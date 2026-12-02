@@ -128,6 +128,8 @@ function syntheticLog({
       time, roll, pitch, yaw,
     },
     battery: { name: 'BAT.Curr', time, current },
+    outputs: null,
+    arming: null,
     params: Object.entries({ ...OLD_PARAMS, ...calParams('', loggedCal), ...calParams('2', loggedCal) })
       .map(([name, value]) => [0, name, value]),
   }

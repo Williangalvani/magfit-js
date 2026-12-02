@@ -40,11 +40,26 @@ export interface CompassSamples {
   motor: Field | null
 }
 
+// Servo outputs (PWM) by output number (SERVOn), only the outputs that were ever non-zero
+export interface FitOutputs {
+  name: 'RCOU' | 'SERVO_OUTPUT_RAW'
+  time: number[]
+  channels: Record<number, number[]>
+}
+
+// Arming changes
+export interface FitArming {
+  time: number[]
+  armed: boolean[]
+}
+
 export interface FitLog {
   kind: LogKind
   compasses: CompassSamples[]
   attitude: { time: number[], roll: number[], pitch: number[], yaw: number[] } | null
   battery: { name: string, time: number[], current: number[] } | null
+  outputs: FitOutputs | null
+  arming: FitArming | null
   params: [number, string, number][]
 }
 

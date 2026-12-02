@@ -238,6 +238,8 @@ describe('orientation check', () => {
         time: data.time, roll: data.roll, pitch: data.pitch, yaw: data.yaw,
       },
       battery: null,
+      outputs: null,
+      arming: null,
       params: Object.entries(logParams).map(([name, value]) => [0, name, value]),
     }
   }
@@ -402,6 +404,72 @@ describe('battery samples', () => {
     const { time } = log.battery!
     expect(time.length).toBe(50)
     time.slice(1).forEach((t, i) => expect(t - time[i]).toBeGreaterThanOrEqual(20))
+  })
+})
+
+describe('motor outputs and arming', () => {
+  test('dataflash RCOU is decimated to 100 ms and keeps only the outputs that were ever non-zero', async () => {
+    const writer = writerWith(FORMATS)
+    for (let i = 0; i < 100; i += 1) {
+      // 50 Hz, C3 starts at sample 40, C2 is always 0
+      writer.write('RCOU', {
+        TimeUS: 1e6 + i * 20000, C1: 1500 + i, C2: 0, C3: i >= 40 ? 1600 : 0,
+      })
+    }
+    writer.write('ARM', { TimeUS: 1.2e6, ArmState: 1 })
+    writer.write('ARM', { TimeUS: 1.3e6, ArmState: 1 })
+    writer.write('ARM', { TimeUS: 2.5e6, ArmState: 0 })
+    const log = await extractFitLog(bufferReader(writer.toArrayBuffer()), 'dataflash') as FitLog
+    const outputs = log.outputs!
+    expect(outputs.name).toBe('RCOU')
+    expect(outputs.time.length).toBe(20)
+    outputs.time.slice(1).forEach((t, i) => expect(t - outputs.time[i]).toBeGreaterThanOrEqual(100))
+    expect(Object.keys(outputs.channels)).toEqual(['1', '3'])
+    expect(outputs.channels[1].slice(0, 3)).toEqual([1500, 1505, 1510])
+    expect(outputs.channels[3].length).toBe(20)
+    expect(outputs.channels[3].slice(6, 10)).toEqual([0, 0, 1600, 1600])
+    // changes only
+    expect(log.arming).toEqual({ time: [1200, 2500], armed: [true, false] })
+  })
+
+  test('none without RCOU or ARM', async () => {
+    const writer = writerWith(FORMATS)
+    writer.write('BAT', { TimeUS: 1e6, Inst: 0, Curr: 10 })
+    const log = await extractFitLog(bufferReader(writer.toArrayBuffer()), 'dataflash') as FitLog
+    expect(log.outputs).toBe(null)
+    expect(log.arming).toBe(null)
+  })
+
+  test('tlog SERVO_OUTPUT_RAW and HEARTBEAT arming of the autopilot', async () => {
+    const processor = new MAVLink20Processor(null, 1, 1)
+    const other = new MAVLink20Processor(null, 2, 1)
+    const start = 1700000000e6
+    const parts: Uint8Array[] = []
+    function servos(first: number): number[] {
+      return [first, 0, 1100, ...new Array(13).fill(0)]
+    }
+    const [type, autopilot] = [MAV_TYPE_SUBMARINE, MAV_AUTOPILOT_ARDUPILOTMEGA]
+    for (let i = 0; i < 20; i += 1) {
+      const timeUs = start + i * 50000
+      // armed at the fourth heartbeat, disarmed at the eighth
+      const baseMode = i >= 6 && i < 14 ? 128 : 0
+      if (i % 2 === 0) {
+        parts.push(tlogPacket(processor, timeUs, 'heartbeat', type, autopilot, baseMode, 0, 0, 3))
+        parts.push(tlogPacket(other, timeUs, 'heartbeat', type, autopilot, 128, 0, 0, 3))
+      }
+      parts.push(tlogPacket(processor, timeUs, 'servo_output_raw', 0, 0, ...servos(1500 + i)))
+      // outputs 17 to 32 of the same autopilot, and another vehicle
+      parts.push(tlogPacket(processor, timeUs, 'servo_output_raw', 0, 1, ...servos(1900)))
+      parts.push(tlogPacket(other, timeUs + 1000, 'servo_output_raw', 0, 0, ...servos(1000)))
+    }
+    const log = await extractFitLog(bufferReader(Buffer.concat(parts).buffer), 'tlog') as FitLog
+    const outputs = log.outputs!
+    expect(outputs.name).toBe('SERVO_OUTPUT_RAW')
+    expect(outputs.time.length).toBe(10)
+    expect(Object.keys(outputs.channels)).toEqual(['1', '3'])
+    expect(outputs.channels[1]).toEqual([1500, 1502, 1504, 1506, 1508, 1510, 1512, 1514, 1516, 1518])
+    expect(log.arming?.armed).toEqual([false, true, false])
+    expect(log.arming?.time).toEqual([start, start + 300000, start + 700000].map((t) => t / 1000))
   })
 })
 

@@ -5,7 +5,10 @@
 // samples and the calibration that was applied to them.
 import { Buffer } from 'buffer'
 
-import type { CompassSamples, FitLog, LogKind } from './types'
+import { MAX_OUTPUTS } from './motorOutput'
+import type {
+  CompassSamples, FitArming, FitLog, FitOutputs, LogKind,
+} from './types'
 import { mavlink20, MAVLink20Processor, MavlinkMessage } from './vendor/libs/mavlink'
 import DataflashParser, { DataflashFormat } from './vendor/tools/parsers/JsDataflashParser/parser'
 import type { LogReader } from './vendor/tools/parsers/summarizeLog'
@@ -20,6 +23,8 @@ const DEFAULT_CHUNK_SIZE = 4 << 20
 // Same decimation as vendor/tools/logSummary.js, the fit uses at most a few
 // thousand samples chosen by attitude
 const MIN_SAMPLE_INTERVAL = 20
+// The motor output is only compared with the battery current
+const OUTPUT_SAMPLE_INTERVAL = 100
 const DEG_TO_RAD = Math.PI / 180
 
 type Vector = [number, number, number]
@@ -32,6 +37,10 @@ class FitLogBuilder {
   }
 
   private battery: FitLog['battery'] = null
+
+  private outputs: FitOutputs | null = null
+
+  private arming: FitArming = { time: [], armed: [] }
 
   private params: [number, string, number][] = []
 
@@ -99,6 +108,38 @@ class FitLogBuilder {
     this.battery.current.push(current)
   }
 
+  // values: [output number, PWM]. An output gets its series at its first non-zero value, it was 0 before.
+  outputSample(name: FitOutputs['name'], t: number, values: [number, number][]): void {
+    if (this.outputs === null) {
+      this.outputs = { name, time: [], channels: {} }
+    }
+    const { time, channels } = this.outputs
+    const n = time.length
+    if (!Number.isFinite(t) || n > 0 && t - time[n - 1] < OUTPUT_SAMPLE_INTERVAL) {
+      return
+    }
+    time.push(t)
+    for (const [channel, value] of values) {
+      if (channels[channel] === undefined && value !== 0) {
+        channels[channel] = new Array(n).fill(0)
+      }
+      channels[channel]?.push(value)
+    }
+    for (const series of Object.values(channels)) {
+      if (series.length === n) {
+        series.push(0)
+      }
+    }
+  }
+
+  armedSample(t: number, armed: boolean): void {
+    const { time, armed: states } = this.arming
+    if (Number.isFinite(t) && (states.length === 0 || states[states.length - 1] !== armed)) {
+      time.push(t)
+      states.push(armed)
+    }
+  }
+
   param(t: number, name: string, value: number): void {
     if (name && Number.isFinite(value)) {
       this.params.push([t, name, value])
@@ -106,13 +147,15 @@ class FitLogBuilder {
   }
 
   finish(kind: LogKind): FitLog {
-    const { battery } = this
+    const { battery, outputs, arming } = this
     return {
       kind,
       compasses: [...this.compasses.values()].sort((a, b) => a.instance - b.instance),
       attitude: this.attitude.time.length >= 2 ? this.attitude : null,
       // like MagFitTool, a battery that never measured a current has none
       battery: battery && battery.current.some((c) => Number.isFinite(c) && c !== 0) ? battery : null,
+      outputs: outputs && outputs.time.length > 0 ? outputs : null,
+      arming: arming.time.length > 0 ? arming : null,
       params: this.params,
     }
   }
@@ -177,6 +220,19 @@ function dataflashBattery(builder: FitLogBuilder, name: string, values: Values, 
 }
 
 const MAG_COLUMNS = ['MagX', 'MagY', 'MagZ', 'OfsX', 'OfsY', 'OfsZ', 'MOX', 'MOY', 'MOZ', 'MOfsX', 'MOfsY', 'MOfsZ']
+const OUTPUT_NUMBERS = Array.from({ length: MAX_OUTPUTS }, (_, i) => i + 1)
+const RCOU_COLUMNS = OUTPUT_NUMBERS.map((n) => `C${n}`)
+
+function dataflashOutputs(builder: FitLogBuilder, name: string, values: Values, t: number): void {
+  const outputs: [number, number][] = []
+  for (const n of OUTPUT_NUMBERS) {
+    const value = values[`C${n}`]
+    if (value !== undefined) {
+      outputs.push([n, value as number])
+    }
+  }
+  builder.outputSample('RCOU', t, outputs)
+}
 
 const DATAFLASH_HANDLERS: Record<string, { columns: string[], handle: DataflashHandler }> = {
   ATT: {
@@ -192,6 +248,15 @@ const DATAFLASH_HANDLERS: Record<string, { columns: string[], handle: DataflashH
   MAG2: { columns: MAG_COLUMNS, handle: dataflashCompass },
   MAG3: { columns: MAG_COLUMNS, handle: dataflashCompass },
   BAT: { columns: ['Inst', 'Instance', 'Curr'], handle: dataflashBattery },
+  RCOU: { columns: RCOU_COLUMNS, handle: dataflashOutputs },
+  ARM: {
+    columns: ['ArmState'],
+    handle: (builder, name, values, t) => {
+      if (values.ArmState !== undefined) {
+        builder.armedSample(t, Boolean(values.ArmState))
+      }
+    },
+  },
   PARM: {
     columns: ['Name', 'Value'],
     handle: (builder, name, values, t) => builder.param(t, values.Name as string, values.Value as number),
@@ -312,6 +377,7 @@ const MIN_TIME_US = 946684800e6
 const MAX_TIME_US = 4102444800e6
 const MAV_COMP_ID_AUTOPILOT1 = 1
 const MAV_AUTOPILOT_INVALID = 8
+const MAV_MODE_FLAG_SAFETY_ARMED = 128
 
 type TlogHandler = (builder: FitLogBuilder, message: MavlinkMessage, t: number) => void
 
@@ -336,6 +402,20 @@ const TLOG_HANDLERS: Record<string, TlogHandler> = {
   },
   PARAM_VALUE: (builder, m, t) => {
     builder.param(t, String(m.param_id).replace(/\0.*$/, ''), m.param_value as number)
+  },
+  SERVO_OUTPUT_RAW: (builder, m, t) => {
+    // other ports have other outputs in the same fields
+    if (m.port !== 0) {
+      return
+    }
+    const outputs: [number, number][] = []
+    for (const n of OUTPUT_NUMBERS) {
+      const value = m[`servo${n}_raw`]
+      if (typeof value === 'number') {
+        outputs.push([n, value])
+      }
+    }
+    builder.outputSample('SERVO_OUTPUT_RAW', t, outputs)
   },
 }
 
@@ -398,7 +478,8 @@ async function extractTlog(reader: LogReader, options: ExtractOptions): Promise<
         break
       }
       const handler = handlers[packet.id]
-      if (handler !== undefined || system === null && packet.id === heartbeatId) {
+      const heartbeat = packet.id === heartbeatId
+      if (handler !== undefined || heartbeat) {
         let message: MavlinkMessage
         try {
           message = processor.decode(Buffer.from(buffer, offset + TIMESTAMP_SIZE, packet.length))
@@ -409,8 +490,11 @@ async function extractTlog(reader: LogReader, options: ExtractOptions): Promise<
         }
         const { srcComponent, srcSystem } = message.header
         const autopilot = srcComponent === MAV_COMP_ID_AUTOPILOT1
-        if (autopilot && packet.id === heartbeatId && message.autopilot !== MAV_AUTOPILOT_INVALID) {
-          system = srcSystem
+        if (autopilot && heartbeat && message.autopilot !== MAV_AUTOPILOT_INVALID) {
+          system = system ?? srcSystem
+          if (srcSystem === system) {
+            builder.armedSample(timeUs / 1000, ((message.base_mode as number) & MAV_MODE_FLAG_SAFETY_ARMED) !== 0)
+          }
         } else if (autopilot && handler !== undefined && (system === null || srcSystem === system)) {
           handler(builder, message, timeUs / 1000)
         }
