@@ -154,10 +154,11 @@ export function defaultFitOptions(summary: LogSummary): FitOptions | null {
   return { fitType: 'iron', fitMotor: compass.motorBlocker === null, yawSource: 'mag' }
 }
 
-// Offsets only (or with scale if offsets can't), for logs without enough coverage for iron
+// Offsets, or offsets and scale if the log allows scale (the fit picks one of them), for logs without enough
+// coverage for iron
 export function partialFitOptions(summary: LogSummary): FitOptions | null {
   const compass = primaryCompass(summary)
-  const fitType = (['offsets', 'scale'] as FitType[]).find((type) => compass?.blockers[type] === null)
+  const fitType = (['scale', 'offsets'] as FitType[]).find((type) => compass?.blockers[type] === null)
   if (!compass || fitType === undefined) {
     return null
   }

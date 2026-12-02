@@ -303,7 +303,7 @@ describe('fit options', () => {
       name: 'MAG[0]', numSamples: 900, coverage: 0.5, motor: null,
     }])
     expect(defaultFitOptions(full)).toEqual({ fitType: 'iron', fitMotor: true, yawSource: 'mag' })
-    expect(partialFitOptions(full)).toEqual({ fitType: 'offsets', fitMotor: true, yawSource: 'mag' })
+    expect(partialFitOptions(full)).toEqual({ fitType: 'scale', fitMotor: true, yawSource: 'mag' })
   })
 
   test('only a partial fit without enough coverage for iron', () => {
@@ -311,8 +311,17 @@ describe('fit options', () => {
       name: 'MAG[0]', numSamples: 900, coverage: 0.2, iron: 'low coverage',
     }])
     expect(defaultFitOptions(level)).toBe(null)
-    expect(partialFitOptions(level)).toEqual({ fitType: 'offsets', fitMotor: false, yawSource: 'mag' })
+    // offsets or scale, the fit picks one
+    expect(partialFitOptions(level)).toEqual({ fitType: 'scale', fitMotor: false, yawSource: 'mag' })
     expect(partialFitOptions(summary([], 'No compass data'))).toBe(null)
+  })
+
+  test('offsets only when scale is blocked', () => {
+    const few = summary([{
+      name: 'MAG[0]', numSamples: 900, coverage: 0.2, iron: 'low coverage',
+    }])
+    few.magfit.compasses[0].blockers.scale = 'Not enough valid samples'
+    expect(partialFitOptions(few)).toEqual({ fitType: 'offsets', fitMotor: false, yawSource: 'mag' })
   })
 })
 

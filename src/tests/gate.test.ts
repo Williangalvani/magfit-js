@@ -197,8 +197,8 @@ describe('iron gate', () => {
     }
     const stability = check(compass.iron!.checks, 'stability')
     expect(stability?.name === 'stability' && stability.offsetChange).toBeGreaterThan(0)
-    // the fallback is picked, offsets only
-    expect(compass.options).toEqual({ ...IRON, fitType: 'offsets' })
+    // the fallback is picked, with scale: TRUE_CAL's iron makes it more than AUTO_FIT_IMPROVEMENT better than offsets
+    expect(compass.options).toEqual({ ...IRON, fitType: 'scale' })
     expect(compass.alternatives.map(({ kind, optIn }) => [kind, optIn])).toEqual([['fallback', false]])
     expect(compass.holdout.error).toBe(null)
   })
@@ -240,7 +240,7 @@ describe('iron gate', () => {
       ['unconstrained-iron', true, 'out-of-range'],
       ['fallback', false, null],
     ])
-    expect(compass.options.fitType).toBe('offsets')
+    expect(compass.options.fitType).toBe('scale')
     expect(compass.fit.ok && compass.fit.violations).toEqual([])
 
     // planCalibration blocks it through the violations (apply.test.ts)
@@ -366,6 +366,54 @@ describe('hold-out error', () => {
     const still = [...new Array(300).fill(5), 0, 1, 2, -1]
     expect(holdoutCoverage(still)).toBe(1 / NUM_BINS)
     expect(holdoutCoverage([])).toBe(0)
+  })
+})
+
+describe('offsets or scale', () => {
+  // what partialFitOptions() requests when the log allows scale
+  const PARTIAL: FitOptions = { ...IRON, fitType: 'scale' }
+
+  function scaled(scale: number): Calibration {
+    return {
+      offsets: [120, -85, 240], diagonals: [1, 1, 1], offDiagonals: [0, 0, 0], scale, motor: [0, 0, 0],
+    }
+  }
+
+  function candidates(compass: CompassFit): [string, boolean][] {
+    return compass.fit.ok ? (compass.fit.candidates ?? []).map(({ fitType, valid }) => [fitType, valid]) : []
+  }
+
+  test('scale is picked when the compass has a scale error', () => {
+    // level, iron is not possible and falls back
+    const log = syntheticLog({ cal: scaled(1.15), maxTilt: 3 })
+    for (const options of [PARTIAL, IRON]) {
+      const [compass] = computeFit('/logs/s.BIN', log, LOCATION, options).compasses
+      expect(compass.options).toEqual({ ...IRON, fitType: 'scale' })
+      expect(compass.fit.ok && compass.fit.fitType).toBe('scale')
+      expect(compass.fit.ok && compass.fit.cal.scale).toBeCloseTo(1.15, 2)
+      expect(candidates(compass)).toEqual([['offsets', true], ['scale', true]])
+      expect(compass.holdout.error).toBe(null)
+      expect(compass.fieldCheck).not.toBe(null)
+    }
+  })
+
+  test('offsets are picked when scale does not reduce the error enough', () => {
+    const log = syntheticLog({ cal: scaled(1), maxTilt: 3 })
+    for (const options of [PARTIAL, IRON]) {
+      const [compass] = computeFit('/logs/t.BIN', log, LOCATION, options).compasses
+      expect(compass.options).toEqual({ ...IRON, fitType: 'offsets' })
+      expect(compass.fit.ok && compass.fit.cal.scale).toBe(1)
+      expect(candidates(compass)).toEqual([['offsets', true], ['scale', true]])
+      expect(compass.holdout.error).toBe(null)
+    }
+  })
+
+  test('only offsets when only offsets are requested', () => {
+    const [compass] = computeFit('/logs/u.BIN', syntheticLog({ cal: scaled(1.15), maxTilt: 3 }), LOCATION, {
+      ...IRON, fitType: 'offsets',
+    }).compasses
+    expect(compass.options.fitType).toBe('offsets')
+    expect(candidates(compass)).toEqual([])
   })
 })
 

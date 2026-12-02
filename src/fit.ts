@@ -15,13 +15,14 @@ import {
 import ParamTimeline from './paramTimeline'
 import type {
   AlternativeKind, Calibration, CompassAlternative, CompassFit, CompassSamples, Field, FieldCheck, FitLog, FitOptions,
-  FitOutcome, FitResult, GateCheck, Holdout, HoldoutError, IronAssessment, OrientationCheck, OrientationParams,
-  SummaryLocation, YawSource,
+  FitOutcome, FitResult, FitType, GateCheck, Holdout, HoldoutError, IronAssessment, OrientationCheck,
+  OrientationParams, SummaryLocation, YawSource,
 } from './types'
 import { earthFieldNED } from './vendor/mavextra/earthfield'
 import {
-  applyCalibration, calibrationError, checkOrientation, fieldBins, fitCalibration, INTERNAL_ORIENTATION_COST_RATIO,
-  interpolate, MOT_COMP_CURRENT, ORIENTATION_COST_RATIO, removeCalibration, weightedRms,
+  applyCalibration, AUTO_FIT_IMPROVEMENT, calibrationError, checkOrientation, fieldBins, fitCalibration,
+  INTERNAL_ORIENTATION_COST_RATIO, interpolate, MOT_COMP_CURRENT, ORIENTATION_COST_RATIO, removeCalibration,
+  weightedRms,
 } from './vendor/tools/magfit'
 
 // Same as MagFitTool
@@ -441,19 +442,47 @@ function alternative(
   }
 }
 
-// Offsets, or offsets and scale if offsets can't be fitted, as partialFitOptions()
-function fitFallback(whole: CompassData, parts: CompassParts | null, requested: FitOptions): CompassAlternative {
-  let options: FitOptions = { ...requested, fitType: 'offsets' }
-  let fitted = evaluate(whole, fitData(whole, { options, bounded: false }))
-  if (!fitted.fit.ok) {
-    const scaleOptions: FitOptions = { ...requested, fitType: 'scale' }
-    const scaled = evaluate(whole, fitData(whole, { options: scaleOptions, bounded: false }))
-    if (scaled.fit.ok) {
-      options = scaleOptions
-      fitted = scaled
+const PARTIAL_FIT_TYPES: FitType[] = ['offsets', 'scale']
+
+// Each of types (simplest first), picked as the vendored 'auto' fit picks: the simplest valid fit, a more complex one
+// only if it is valid and reduces the error by more than AUTO_FIT_IMPROVEMENT. Without a valid fit, the simplest one
+// that succeeded. The picked fit has the candidates of all of them, as an 'auto' fit.
+function fitPartial(whole: CompassData, parts: CompassParts | null, requested: FitOptions, types: FitType[]):
+  { options: FitOptions, fitted: Fitted, holdout: Holdout } {
+  const fits = types.map((fitType) => {
+    const options: FitOptions = { ...requested, fitType }
+    return { options, fit: fitData(whole, { options, bounded: false }) }
+  })
+  let chosen: typeof fits[number] | null = null
+  let chosenError = Infinity
+  for (const candidate of fits) {
+    const { fit } = candidate
+    if (fit.ok && fit.valid && fit.rmsError < (1 - AUTO_FIT_IMPROVEMENT) * chosenError) {
+      chosen = candidate
+      chosenError = fit.rmsError
     }
   }
-  const { holdout } = fitPart(parts, { options, bounded: false })
+  chosen = chosen ?? fits.find(({ fit }) => fit.ok) ?? fits[0]
+  let { fit } = chosen
+  if (fit.ok && fits.length > 1) {
+    fit = {
+      ...fit,
+      candidates: fits.map(({ options, fit: other }) => ({
+        fitType: options.fitType,
+        ok: other.ok,
+        valid: other.ok && other.valid,
+        rmsError: other.ok ? other.rmsError : NaN,
+        message: other.ok ? null : other.message,
+      })),
+    }
+  }
+  const { options } = chosen
+  return { options, fitted: evaluate(whole, fit), holdout: fitPart(parts, { options, bounded: false }).holdout }
+}
+
+// Offsets or scale, as a partial fit
+function fitFallback(whole: CompassData, parts: CompassParts | null, requested: FitOptions): CompassAlternative {
+  const { options, fitted, holdout } = fitPartial(whole, parts, requested, PARTIAL_FIT_TYPES)
   return alternative('fallback', options, fitted, holdout, false, null)
 }
 
@@ -591,8 +620,9 @@ function fitCompass(
   if (options.fitType === 'iron') {
     Object.assign(result, fitIron(whole, parts, options, level))
   } else {
-    const method = { options, bounded: false }
-    Object.assign(result, evaluate(whole, fitData(whole, method)), { holdout: fitPart(parts, method).holdout })
+    const types = options.fitType === 'scale' ? PARTIAL_FIT_TYPES : [options.fitType]
+    const { options: chosen, fitted, holdout } = fitPartial(whole, parts, options, types)
+    Object.assign(result, fitted, { options: chosen, holdout })
   }
   result.orientationCheck = orientationCheck(input, params, compass.instance, earthField, options)
   return result

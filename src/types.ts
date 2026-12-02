@@ -21,6 +21,8 @@ export interface LogFile {
 }
 
 export interface FitOptions {
+  // Requested, 'scale' fits offsets too and picks one of them as the vendored 'auto' fit does. In a CompassFit, the
+  // fit that was picked.
   fitType: FitType
   fitMotor: boolean
   yawSource: YawSource
