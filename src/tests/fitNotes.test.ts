@@ -14,8 +14,10 @@ const FAILED: FitOutcome = { ok: false, message: 'Not enough samples' }
 function outcome(coverage: number): FitOutcome {
   return {
     ok: true,
+    fitType: 'offsets',
     valid: true,
     violations: [],
+    warnings: [],
     cal: CAL,
     rmsError: 2,
     numSamples: 1500,
@@ -42,7 +44,7 @@ function compass(instance: number, fitType: FitType, fit: FitOutcome): CompassFi
     alternatives: [],
     logCalibration: CAL,
     orientation: null,
-    orientationCheck: { checked: false, message: 'Internal compass' },
+    orientationCheck: { checked: false, message: 'No attitude yaw data' },
     motorRemoved: true,
     changedParams: [],
     error: null,

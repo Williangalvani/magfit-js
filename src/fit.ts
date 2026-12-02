@@ -20,8 +20,8 @@ import type {
 } from './types'
 import { earthFieldNED } from './vendor/mavextra/earthfield'
 import {
-  applyCalibration, calibrationError, checkOrientation, fieldBins, fitCalibration, interpolate, MOT_COMP_CURRENT,
-  removeCalibration, weightedRms,
+  applyCalibration, calibrationError, checkOrientation, fieldBins, fitCalibration, INTERNAL_ORIENTATION_COST_RATIO,
+  interpolate, MOT_COMP_CURRENT, ORIENTATION_COST_RATIO, removeCalibration, weightedRms,
 } from './vendor/tools/magfit'
 
 // Same as MagFitTool
@@ -125,12 +125,21 @@ class LogParams {
   // COMPASS_ORIENTx and COMPASS_EXTERNx (EXTERNAL for the first compass), null if not in the log
   orientation(compass: number): OrientationParams | null {
     const orientationName = orientParamName(compass, this.newFormat)
+    const externalName = externalParamName(compass, this.newFormat)
     const orientation = this.last[orientationName]
-    const external = this.last[externalParamName(compass, this.newFormat)]
+    const external = this.last[externalName]
     if (!Number.isFinite(orientation) || !Number.isFinite(external)) {
       return null
     }
-    return { orientationName, orientation: Math.round(orientation), external: external !== 0 }
+    const board = Math.round(this.last.AHRS_ORIENTATION || 0)
+    return {
+      orientationName,
+      externalName,
+      orientation: Math.round(orientation),
+      external: external !== 0,
+      rotation: external !== 0 ? Math.round(orientation) : board,
+      rotationParam: external !== 0 ? orientationName : 'AHRS_ORIENTATION',
+    }
   }
 
   calibrationNames(compass: number): string[] {
@@ -189,8 +198,8 @@ function orientationCheck(
   if (!orientation) {
     return { checked: false, message: 'No COMPASS_ORIENT or COMPASS_EXTERN params in the log' }
   }
-  if (params.timeline.changedDuringLog(orientation.orientationName)) {
-    return { checked: false, message: `${orientation.orientationName} changed during the log` }
+  if (params.timeline.changedDuringLog(orientation.rotationParam)) {
+    return { checked: false, message: `${orientation.rotationParam} changed during the log` }
   }
   if (input.raw === null) {
     return { checked: false, message: 'No compass data' }
@@ -202,8 +211,8 @@ function orientationCheck(
     yaw: input.yaw,
     earthField,
     yawSource: options.yawSource,
-    orientation: orientation.orientation,
-    external: orientation.external,
+    orientation: orientation.rotation,
+    minCostRatio: orientation.external ? ORIENTATION_COST_RATIO : INTERNAL_ORIENTATION_COST_RATIO,
     // cost ratios don't need a fully converged fit for every rotation
     tolerance: 1e-6,
   })

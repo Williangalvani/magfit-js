@@ -15,31 +15,58 @@
 // scale, motor: [3] }. Angles are in radians and fields in mGauss.
 
 export const FIT_TYPES = {
+    auto: 'Auto (simplest good fit)',
     offsets: 'Offsets',
     scale: 'Offsets and scale',
     iron: 'Offsets and iron'
 }
+
+// The fit types an auto fit tries, from the fewest parameters. One with more
+// is only chosen if it reduces the error by more than AUTO_FIT_IMPROVEMENT.
+export const AUTO_FIT_TYPES = ['offsets', 'scale', 'iron']
+export const AUTO_FIT_IMPROVEMENT = 0.1
 
 export const YAW_SOURCES = {
     mag: 'Compass (tilt compensated)',
     att: 'Attitude (EKF) yaw'
 }
 
+// The firmware only applies COMPASS_SCALE within [1/1.5, 1.5], the range its
+// compass calibrator sets it in (COMPASS_MAX_SCALE_FACTOR)
+const MAX_SCALE_FACTOR = 1.5
+
 // Fits with any parameter outside of these (open) ranges are invalid. Offsets
-// to scale are the WebTools MAGFit limits, motor is the COMPASS_MOT_* param
-// range. All are inside the firmware limits: |OFS| < COMPASS_OFFS_MAX (default
-// 1800), the compass calibrator accepts DIA in (0.2, 5) and |ODI| < 1, and
-// SCALE is only applied within [1/1.5, 1.5].
+// to off-diagonals are the WebTools MAGFit limits, scale the range the firmware
+// applies and motor the COMPASS_MOT_* param range. All are inside the firmware
+// limits: |OFS| < COMPASS_OFFS_MAX (default 1800) and the compass calibrator
+// accepts DIA in (0.2, 5) and |ODI| < 1.
 export const PARAM_RANGES = {
     offsets: [-1500, 1500],
     diagonals: [0.8, 1.2],
     offDiagonals: [-0.2, 0.2],
-    scale: [0.8, 1.2],
+    scale: [1 / MAX_SCALE_FACTOR, MAX_SCALE_FACTOR],
     motor: [-1000, 1000]
+}
+
+// Valid fits with a parameter outside of these (open) ranges get a warning:
+// a scale correction of more than 20% (the DIA limit) is unusual for a
+// sensor, it can also come from a local field that differs from the model
+export const PARAM_WARNING_RANGES = {
+    scale: [0.8, 1.2]
 }
 
 // COMPASS_MOTCT value for current based motor compensation
 export const MOT_COMP_CURRENT = 2
+
+// Battery current checks for current based motor compensation, which models
+// the field of the motor wiring: the current must be positive, vary, be small
+// with the motors off and follow the motor output
+const MAX_NEGATIVE_CURRENT = -1
+const MIN_CURRENT_SPREAD = 1
+const MAX_IDLE_CURRENT = 10
+const MIN_RUNNING_THROTTLE = 0.05
+const MIN_THROTTLE_SPREAD = 0.1
+const MIN_THROTTLE_CORRELATION = 0.3
 
 // Minimum variation of the expected field direction, in the direction it
 // varies least, for an iron fit. Below this (mostly level flight) the Z
@@ -52,7 +79,6 @@ export const MIN_IRON_EXCITATION = 0.05
 // determined.
 export const MIN_IRON_COVERAGE = 0.3
 
-const MAX_SCALE_FACTOR = 1.5
 const MIN_SAMPLES = 30
 const MIN_CURRENT_RANGE = 0.5
 const AXES = ['x', 'y', 'z']
@@ -250,6 +276,81 @@ export function interpolate (times, values, queryTimes, period = null) {
         out[q] = v0 + ratio * delta
     }
     return out
+}
+
+function percentile (sorted, fraction) {
+    return sorted[Math.min(sorted.length - 1, Math.floor(fraction * sorted.length))]
+}
+
+function correlation (a, b) {
+    const n = a.length
+    const meanA = a.reduce((sum, v) => sum + v, 0) / n
+    const meanB = b.reduce((sum, v) => sum + v, 0) / n
+    let ab = 0
+    let aa = 0
+    let bb = 0
+    for (let i = 0; i < n; i++) {
+        ab += (a[i] - meanA) * (b[i] - meanB)
+        aa += (a[i] - meanA) ** 2
+        bb += (b[i] - meanB) ** 2
+    }
+    return aa > 0 && bb > 0 ? ab / Math.sqrt(aa * bb) : 0
+}
+
+// Whether a battery current can be used to fit current based motor
+// compensation. current is in amps, throttle (motor output, 0 to 1) and armed
+// (booleans) are at the same samples, either may be null if unknown. Returns
+// { usable, reasons, median, low, high, correlation } where reasons say why
+// it can't be used, low and high are the 5th and 95th percentiles and
+// correlation is that with the throttle (null if it can't be computed).
+export function assessCurrent ({ current, throttle = null, armed = null }) {
+    const indices = [...current.keys()].filter(i => Number.isFinite(current[i]) &&
+        (!throttle || Number.isFinite(throttle[i])))
+    const result = { usable: false, reasons: [], median: NaN, low: NaN, high: NaN, correlation: null }
+    if (indices.length < MIN_SAMPLES) {
+        result.reasons.push(`only ${indices.length} current samples`)
+        return result
+    }
+    const amps = indices.map(i => current[i])
+    const sorted = [...amps].sort((a, b) => a - b)
+    result.median = percentile(sorted, 0.5)
+    result.low = percentile(sorted, 0.05)
+    result.high = percentile(sorted, 0.95)
+    const format = value => value.toFixed(1)
+    if (result.median < MAX_NEGATIVE_CURRENT) {
+        result.reasons.push(`negative (median ${format(result.median)} A)`)
+    }
+    if (result.high - result.low < MIN_CURRENT_SPREAD) {
+        result.reasons.push(`constant (${format(result.low)} to ${format(result.high)} A)`)
+    }
+
+    const isArmed = i => !armed || armed[i] !== false
+    const running = i => isArmed(i) && (!throttle || throttle[i] >= MIN_RUNNING_THROTTLE)
+    const off = indices.filter(i => !running(i))
+    if (off.length === indices.length) {
+        result.reasons.push(armed && indices.every(i => !isArmed(i))
+            ? 'the vehicle was not armed during the log'
+            : 'the motor output was zero for the whole log')
+    }
+    if (off.length >= MIN_SAMPLES) {
+        const idle = off.map(i => Math.abs(current[i])).sort((a, b) => a - b)
+        const idleMedian = percentile(idle, 0.5)
+        if (idleMedian > MAX_IDLE_CURRENT) {
+            result.reasons.push(`${format(idleMedian)} A with the motors off`)
+        }
+    }
+    if (throttle) {
+        const outputs = indices.map(i => throttle[i])
+        const sortedOutputs = [...outputs].sort((a, b) => a - b)
+        if (percentile(sortedOutputs, 0.95) - percentile(sortedOutputs, 0.05) >= MIN_THROTTLE_SPREAD) {
+            result.correlation = correlation(amps, outputs)
+            if (result.correlation < MIN_THROTTLE_CORRELATION) {
+                result.reasons.push(`does not follow the motor output (correlation ${result.correlation.toFixed(2)})`)
+            }
+        }
+    }
+    result.usable = result.reasons.length === 0
+    return result
 }
 
 // Body to earth rotation matrix, same convention as Matrix3.fromEuler
@@ -926,7 +1027,7 @@ export function fitSuitability ({
     const binYaws = binningYaws({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples })
     const selection = selectFitSamples({ raw, roll, pitch, yaw, earthField, yawSource, maxSamples, binYaws })
     const blockers = {}
-    for (const fitType of Object.keys(FIT_TYPES)) {
+    for (const fitType of AUTO_FIT_TYPES) {
         blockers[fitType] = fitBlocker(selection, fitType, false)
     }
     let currentRange = 0
@@ -969,14 +1070,45 @@ export function fitSuitability ({
 // weights.
 //
 // Returns { ok: false, message } if no fit is possible, otherwise { ok: true,
-// valid, violations, cal, ... } where valid is false if any param is outside
-// PARAM_RANGES (listed in violations).
-export function fitCalibration ({
+// fitType, valid, violations, warnings, cal, ... } where valid is false if
+// any param is outside PARAM_RANGES (listed in violations) and warnings lists
+// those outside PARAM_WARNING_RANGES.
+//
+// fitType 'auto' fits each of AUTO_FIT_TYPES and returns the chosen fit, with
+// fitType set to its type and candidates: [{ fitType, ok, valid, rmsError,
+// message }] for all of them. Without a valid fit it returns the simplest one
+// that succeeded (or the first failure).
+export function fitCalibration (options) {
+    if (options.fitType !== 'auto') {
+        return fitOne(options)
+    }
+    const results = AUTO_FIT_TYPES.map(fitType => fitOne({ ...options, fitType }))
+    let chosen = null
+    for (const result of results) {
+        if (result.ok && result.valid &&
+            (chosen === null || result.rmsError < (1 - AUTO_FIT_IMPROVEMENT) * chosen.rmsError)) {
+            chosen = result
+        }
+    }
+    if (chosen === null) {
+        chosen = results.find(result => result.ok) || results[0]
+    }
+    const candidates = results.map((result, k) => ({
+        fitType: AUTO_FIT_TYPES[k],
+        ok: result.ok,
+        valid: Boolean(result.valid),
+        rmsError: result.ok ? result.rmsError : NaN,
+        message: result.message || null
+    }))
+    return { ...chosen, candidates }
+}
+
+function fitOne ({
     raw, roll, pitch, yaw, current, earthField,
     fitType = 'offsets', fitMotor = false, yawSource = 'mag',
     maxSamples = 5000, maxIterations = 100, tolerance = 1e-9
 }) {
-    if (!(fitType in FIT_TYPES)) {
+    if (!AUTO_FIT_TYPES.includes(fitType)) {
         return failure(`Unknown fit type ${fitType}`)
     }
     if (!(yawSource in YAW_SOURCES)) {
@@ -1018,8 +1150,10 @@ export function fitCalibration ({
     const violations = rangeViolations(cal)
     return {
         ok: true,
+        fitType,
         valid: violations.length === 0,
         violations,
+        warnings: rangeWarnings(cal),
         cal,
         // bin weighted, the mean weight is 1
         rmsError: Math.sqrt(cost / indices.length),
@@ -1113,14 +1247,21 @@ function fitSelected ({
     return { cal, cost: state.cost, iterations, converged }
 }
 
+function outsideRange (name, value, range) {
+    return value > range[0] && value < range[1] ? [] : [{ name, value, range }]
+}
+
+// Valid parameters outside of PARAM_WARNING_RANGES, as rangeViolations()
+export function rangeWarnings (cal) {
+    return rangeViolations(cal).length > 0 ? [] : outsideRange('SCALE', cal.scale, PARAM_WARNING_RANGES.scale)
+}
+
 // Parameters outside of PARAM_RANGES: [{ name, value, range }] where name is
 // the param suffix (OFS_X, DIA_Y, ODI_Z, SCALE, MOT_X)
 export function rangeViolations (cal) {
     const violations = []
     const check = (name, value, range) => {
-        if (!(value > range[0] && value < range[1])) {
-            violations.push({ name, value, range })
-        }
+        violations.push(...outsideRange(name, value, range))
     }
     for (let i = 0; i < 3; i++) {
         const axis = AXES[i].toUpperCase()
@@ -1208,6 +1349,11 @@ export const CHECKED_ROTATIONS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24,
 // than this times its cost
 export const ORIENTATION_COST_RATIO = 2
 
+// Internal compasses are mounted with the IMUs, so a wrong orientation is
+// less likely and is only suggested on stronger evidence, the confidence the
+// firmware calibrator needs to report a non-right angle orientation
+export const INTERNAL_ORIENTATION_COST_RATIO = 4
+
 export function rotationName (rotation) {
     const name = rotation in ROTATIONS ? ROTATIONS[rotation].name : CUSTOM_ROTATION_NAMES[rotation] || 'Unknown'
     return `${rotation}:${name}`
@@ -1242,18 +1388,32 @@ function transpose3 (m) {
     return [0, 1, 2].map(i => [0, 1, 2].map(j => m[j][i]))
 }
 
+// A body frame field, with the calibration removed, rotated by the firmware
+// with rotation from, as it would be with rotation to instead. The firmware
+// applies the calibration after rotating, so the result can be fitted for to.
+export function reorientField (field, from, to) {
+    const fromMatrix = rotationMatrix(from)
+    const toMatrix = rotationMatrix(to)
+    if (fromMatrix === null || toMatrix === null) {
+        return null
+    }
+    const m = [0, 1, 2].map(i => [0, 1, 2].map(j =>
+        toMatrix[i][0] * fromMatrix[j][0] + toMatrix[i][1] * fromMatrix[j][1] + toMatrix[i][2] * fromMatrix[j][2]))
+    return rotateField(field, m)
+}
+
 // Check a compass orientation, like WebTools MAGFit: the raw field is rotated
 // back into the sensor frame, then for each rotation of CHECKED_ROTATIONS
 // (and the logged one) rotated into the body frame and fitted with offsets
 // (with yawSource, on the same samples and weights for all rotations). The
 // rotation with the lowest cost is suggested if it is not the logged one and
-// the next best cost is more than ORIENTATION_COST_RATIO times it.
+// the next best cost is more than minCostRatio times it.
 //
-// raw is as for fitCalibration(), orientation is the
-// COMPASS_ORIENTx value and external whether the compass is external
-// (COMPASS_EXTERNx not 0). The firmware only rotates external compasses by
-// COMPASS_ORIENTx, internal ones are rotated with the board by
-// AHRS_ORIENTATION (as the IMUs, so the attitude) and are not checked.
+// raw is as for fitCalibration(), orientation the rotation the firmware
+// applied to the compass: COMPASS_ORIENTx for external compasses (and forced
+// external, COMPASS_EXTERNx 2), AHRS_ORIENTATION for internal ones, which are
+// rotated with the board. Use INTERNAL_ORIENTATION_COST_RATIO for internal
+// compasses.
 //
 // Returns { checked: false, message } if the orientation can't be checked,
 // otherwise { checked: true, orientation, correct, costRatio, suggestion,
@@ -1262,13 +1422,10 @@ function transpose3 (m) {
 // fitCalibration(), loggedRmsError that of the logged orientation and
 // suggestion the rotation to use, or null.
 export function checkOrientation ({
-    raw, roll, pitch, yaw, earthField, yawSource = 'mag', orientation, external,
+    raw, roll, pitch, yaw, earthField, yawSource = 'mag', orientation, minCostRatio = ORIENTATION_COST_RATIO,
     maxSamples = 2000, maxIterations = 100, tolerance = 1e-9
 }) {
     const skip = message => ({ checked: false, message })
-    if (!external) {
-        return skip('Internal compass, rotated with the board by AHRS_ORIENTATION')
-    }
     const logged = rotationMatrix(orientation)
     if (logged === null) {
         return skip(`Can't check rotation ${rotationName(orientation)}`)
@@ -1322,7 +1479,8 @@ export function checkOrientation ({
         orientation,
         correct,
         costRatio,
-        suggestion: !correct && costRatio > ORIENTATION_COST_RATIO ? results[0].rotation : null,
+        minCostRatio,
+        suggestion: !correct && costRatio > minCostRatio ? results[0].rotation : null,
         loggedRmsError: loggedResult ? loggedResult.rmsError : NaN,
         results: results.map(({ rotation, rmsError, cal }) => ({ rotation, rmsError, cal }))
     }

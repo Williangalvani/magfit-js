@@ -149,8 +149,10 @@ describe('diveAutoPickReady', () => {
       options: { fitType: 'offsets', fitMotor: false, yawSource: 'mag' },
       fit: {
         ok: true,
+        fitType: 'offsets',
         valid: true,
         violations: [],
+        warnings: [],
         cal: {
           offsets: [0, 0, 0], diagonals: [1, 1, 1], offDiagonals: [0, 0, 0], scale: 1, motor: [0, 0, 0],
         },

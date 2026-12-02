@@ -5,7 +5,9 @@ Only `src/libs/magfit/magfit.worker.ts` loads the parsers and `mavlink.js`, so t
 
 - Repository: https://github.com/ArduPilot/UAVLogViewer, fork https://github.com/Williangalvani/UAVLogViewer
 - Branch: `cursor/magfit-lsq-undo-cal-295a`
-- Commit: `c42ce413e4af5d6860c72552283c73b42dcceb48`
+- Commit: `45bf1e670561efe886b19f921bc3a445e69d1315`. Of the vendored UAVLogViewer files only `src/tools/magfit.js`
+  changed since `c42ce413e4af5d6860c72552283c73b42dcceb48`, the others are unchanged between the two commits, so this
+  commit applies to all of them.
 - JsDataflashParser (UAVLogViewer submodule `src/tools/parsers/JsDataflashParser`):
   https://github.com/Williangalvani/JsDataflashParser at `d8967f6e4b4415492ea7d9b1adb1a6dc026f2b75`
 - jspack 0.0.4 (npm `jspack`, a dependency of UAVLogViewer's `mavlink.js`)
@@ -34,6 +36,9 @@ Not vendored files are written for BlueOS:
 - `shims/underscore.ts` and `shims/int64-buffer.ts`: the parts of the `underscore` and `int64-buffer` packages that
   `mavlink.js` uses, instead of adding them as dependencies.
 - `*.d.ts`: types of the vendored modules used from TypeScript.
+
+UAVLogViewer's `src/tools/deviceid.js` is not vendored, compass device IDs are decoded by
+`src/utils/deviceid_decoder.ts`.
 
 ## Local modifications
 

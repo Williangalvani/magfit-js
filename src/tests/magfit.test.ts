@@ -1,4 +1,4 @@
-// Port of UAVLogViewer test/unit/specs/magfit.spec.js at c42ce413e4af5d6860c72552283c73b42dcceb48 to bun test
+// Port of UAVLogViewer test/unit/specs/magfit.spec.js at 45bf1e670561efe886b19f921bc3a445e69d1315 to bun test
 // kept close to the original to follow upstream changes, so it stays untyped like the original
 /* eslint-disable no-plusplus, func-style, no-confusing-arrow, @typescript-eslint/explicit-function-return-type */
 /* eslint-disable @typescript-eslint/ban-ts-comment */
@@ -7,6 +7,7 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   applyCalibration,
+  assessCurrent,
   binnedSubset,
   binWeights,
   bodyFrameField,
@@ -20,13 +21,17 @@ import {
   fitCalibration,
   fitSuitability,
   identityCalibration,
+  INTERNAL_ORIENTATION_COST_RATIO,
   interpolate,
   magHeading,
   MIN_IRON_COVERAGE,
   MIN_IRON_EXCITATION,
   NUM_BINS,
+  ORIENTATION_COST_RATIO,
   rangeViolations,
+  rangeWarnings,
   removeCalibration,
+  reorientField,
   rotationMatrix,
   rotationName,
   ROTATIONS,
@@ -529,15 +534,16 @@ describe('fitCalibration', () => {
     return { flight, offsets }
   }
 
-  test('scale fit outside of the typical range is invalid but reported', () => {
+  test('scale fit outside of the typical range is valid with a warning', () => {
     const { flight, offsets } = shrunkFlight(0.75)
     for (const yawSource of ['att', 'mag']) {
       const result = fitCalibration({
         ...flight, earthField: EARTH_FIELD, fitType: 'scale', yawSource,
       })
       expect(result.ok).toBe(true)
-      expect(result.valid).toBe(false)
-      expect(result.violations.map((v) => v.name)).toEqual(['SCALE'])
+      expect(result.valid).toBe(true)
+      expect(result.violations).toEqual([])
+      expect(result.warnings.map((w) => [w.name, w.range])).toEqual([['SCALE', [0.8, 1.2]]])
       expect(Math.abs(result.cal.scale - 0.75)).toBeLessThan(1e-4)
       expectClose(result.cal.offsets, offsets, 0.05)
       // the reported error is the error of the params as written
@@ -574,6 +580,46 @@ describe('fitCalibration', () => {
     expect(result.valid).toBe(true)
     expect(Math.abs(result.cal.scale - 0.9)).toBeLessThan(1e-4)
     expectClose(result.cal.diagonals, [1, 1, 1], 1e-4)
+  })
+
+  describe('auto', () => {
+    const summary = (result) => result.candidates.map((c) => [c.fitType, c.ok, c.valid])
+
+    const scaled = { ...identityCalibration(), offsets: [40, -30, 60], scale: 1.1 }
+
+    test('uses more parameters only when they are clearly better', () => {
+      const flight = syntheticFlight(scaled, { noise: 3 })
+      const result = fitCalibration({ ...flight, earthField: EARTH_FIELD, fitType: 'auto' })
+      expect(result.fitType).toBe('scale')
+      expect(summary(result)).toEqual([['offsets', true, true], ['scale', true, true], ['iron', true, true]])
+      const [offsets, scale, iron] = result.candidates.map((c) => c.rmsError)
+      expect(scale).toBeLessThan(0.9 * offsets)
+      // iron fits as well as scale but isn't better, so scale is used
+      expect(iron).toBeGreaterThan(0.9 * scale)
+      expect(result.rmsError).toBe(scale)
+
+      const plain = syntheticFlight({ ...identityCalibration(), offsets: [40, -30, 60] }, { noise: 3 })
+      const offsetsOnly = fitCalibration({ ...plain, earthField: EARTH_FIELD, fitType: 'auto' })
+      expect(offsetsOnly.fitType).toBe('offsets')
+      expectClose(offsetsOnly.cal.offsets, [40, -30, 60], 1)
+    })
+
+    test('skips fits that are blocked or invalid', () => {
+      // level only: no iron
+      const level = syntheticFlight(scaled, { noise: 3, maxTilt: 0 })
+      const result = fitCalibration({
+        ...level, earthField: EARTH_FIELD, fitType: 'auto', yawSource: 'att',
+      })
+      expect(result.fitType).toBe('scale')
+      expect(result.candidates[2].ok).toBe(false)
+      expect(result.candidates[2].message).toMatch(/to fit iron/)
+      // a scale the firmware ignores fails and iron is invalid
+      const { flight } = shrunkFlight(0.6)
+      const shrunk = fitCalibration({ ...flight, earthField: EARTH_FIELD, fitType: 'auto' })
+      expect(summary(shrunk)).toEqual([['offsets', true, true], ['scale', false, false], ['iron', true, false]])
+      expect(shrunk.fitType).toBe('offsets')
+      expect(shrunk.valid).toBe(true)
+    })
   })
 })
 
@@ -717,13 +763,74 @@ describe('rangeViolations', () => {
       offsets: [1600, 0, -1501],
       diagonals: [1, 0.7, 1],
       offDiagonals: [0, 0, 0.25],
-      scale: 1.3,
+      scale: 1.6,
       motor: [0, 1200, 0],
     }
     expect(rangeViolations(cal).map((w) => w.name)).toEqual(['OFS_X', 'DIA_Y', 'OFS_Z', 'ODI_Z', 'SCALE', 'MOT_Y'])
     expect(rangeViolations({ ...identityCalibration(), scale: NaN }).map((w) => w.name)).toEqual(['SCALE'])
     // the limits themselves are out of range, like WebTools
-    expect(rangeViolations({ ...identityCalibration(), scale: 0.8 }).map((w) => w.name)).toEqual(['SCALE'])
+    expect(rangeViolations({ ...identityCalibration(), diagonals: [1, 1, 1.2] }).map((w) => w.name))
+      .toEqual(['DIA_Z'])
+    // SCALE is valid where the firmware applies it
+    expect(rangeViolations({ ...identityCalibration(), scale: 1.3 })).toEqual([])
+    expect(rangeViolations({ ...identityCalibration(), scale: 0.67 })).toEqual([])
+    expect(rangeViolations({ ...identityCalibration(), scale: 0.66 }).map((w) => w.name)).toEqual(['SCALE'])
+  })
+
+  test('warns about a large scale correction of a valid fit', () => {
+    expect(rangeWarnings({ ...identityCalibration(), scale: 1.216 })).toEqual([
+      { name: 'SCALE', value: 1.216, range: [0.8, 1.2] },
+    ])
+    expect(rangeWarnings({ ...identityCalibration(), scale: 0.8 }).map((w) => w.name)).toEqual(['SCALE'])
+    expect(rangeWarnings({ ...identityCalibration(), scale: 1.19 })).toEqual([])
+    // an invalid fit is not used, so no warning
+    expect(rangeWarnings({ ...identityCalibration(), scale: 1.3, offsets: [2000, 0, 0] })).toEqual([])
+  })
+})
+
+describe('assessCurrent', () => {
+  const n = 200
+  const throttle = Array.from({ length: n }, (v, i) => 0.5 + 0.4 * Math.sin(i / 10))
+  const motorCurrent = throttle.map((t) => 1 + 40 * t)
+
+  test('accepts a current that follows the motor output', () => {
+    const check = assessCurrent({ current: motorCurrent, throttle, armed: throttle.map(() => true) })
+    expect(check.usable).toBe(true)
+    expect(check.reasons).toEqual([])
+    expect(check.correlation).toBeCloseTo(1, 5)
+  })
+
+  test('rejects a negative constant current at zero throttle', () => {
+    // the boat log: -133 A while disarmed in MANUAL with the outputs at trim
+    const current = Array.from({ length: n }, (v, i) => -133 + 0.5 * Math.sin(i))
+    const check = assessCurrent({ current, throttle: throttle.map(() => 0) })
+    expect(check.usable).toBe(false)
+    expect(check.reasons).toEqual([
+      'negative (median -133.0 A)',
+      'constant (-133.5 to -132.5 A)',
+      'the motor output was zero for the whole log',
+      '133.0 A with the motors off',
+    ])
+  })
+
+  test('rejects a current while never armed', () => {
+    const check = assessCurrent({ current: motorCurrent, armed: motorCurrent.map(() => false) })
+    expect(check.reasons).toContain('the vehicle was not armed during the log')
+    expect(check.reasons).toContain('22.6 A with the motors off')
+  })
+
+  test('rejects a current that does not follow the motor output', () => {
+    const current = throttle.map((t, i) => 20 + 10 * Math.cos(i * 1.7))
+    const check = assessCurrent({ current, throttle })
+    expect(check.usable).toBe(false)
+    expect(check.reasons).toHaveLength(1)
+    expect(check.reasons[0]).toMatch(/^does not follow the motor output \(correlation -?0\.\d\d\)$/)
+  })
+
+  test('without throttle or arming only checks the current itself', () => {
+    expect(assessCurrent({ current: motorCurrent }).usable).toBe(true)
+    expect(assessCurrent({ current: motorCurrent.map(() => 5) }).reasons).toEqual(['constant (5.0 to 5.0 A)'])
+    expect(assessCurrent({ current: [1, 2, NaN] }).reasons).toEqual(['only 2 current samples'])
   })
 })
 
@@ -816,7 +923,7 @@ describe('orientation', () => {
     test.each([[8, 12], [0, 2], [16, 24], [12, 37]])('finds %s logged as %s', (trueRotation, loggedRotation) => {
       const flight = orientedFlight(trueRotation, loggedRotation)
       const check = checkOrientation({
-        ...flight, earthField: EARTH_FIELD, yawSource, orientation: loggedRotation, external: true,
+        ...flight, earthField: EARTH_FIELD, yawSource, orientation: loggedRotation,
       })
       expect(check.checked).toBe(true)
       expect(check.correct).toBe(false)
@@ -830,7 +937,7 @@ describe('orientation', () => {
     test.each([0, 8, 12, 25, 42])('no false positive for a correct orientation %s', (rotation) => {
       const flight = orientedFlight(rotation, rotation)
       const check = checkOrientation({
-        ...flight, earthField: EARTH_FIELD, yawSource, orientation: rotation, external: true,
+        ...flight, earthField: EARTH_FIELD, yawSource, orientation: rotation,
       })
       expect(check.checked).toBe(true)
       expect(check.correct).toBe(true)
@@ -843,9 +950,7 @@ describe('orientation', () => {
   test('a duplicate rotation is not reported as wrong', () => {
     // 26 is the same rotation as 14
     const flight = orientedFlight(14, 26)
-    const check = checkOrientation({
-      ...flight, earthField: EARTH_FIELD, orientation: 26, external: true,
-    })
+    const check = checkOrientation({ ...flight, earthField: EARTH_FIELD, orientation: 26 })
     expect(check.correct).toBe(true)
     expect(check.suggestion).toBe(null)
   })
@@ -854,9 +959,7 @@ describe('orientation', () => {
     // Pitch180 is Roll180 then Yaw180: without tilt the compass heading
     // follows the yaw error so the two fit the same
     const flight = orientedFlight(8, 12, { maxTilt: 0 })
-    const options = {
-      ...flight, earthField: EARTH_FIELD, orientation: 12, external: true,
-    }
+    const options = { ...flight, earthField: EARTH_FIELD, orientation: 12 }
     const mag = checkOrientation({ ...options, yawSource: 'mag' })
     expect(mag.checked).toBe(true)
     expect(mag.costRatio).toBeLessThan(2)
@@ -865,13 +968,55 @@ describe('orientation', () => {
     expect(checkOrientation({ ...options, yawSource: 'att' }).suggestion).toBe(8)
   })
 
-  test('internal compasses and custom rotations are not checked', () => {
+  test('suggests a rotation only above minCostRatio', () => {
+    // an internal compass logged with the board rotation (AHRS_ORIENTATION 8)
+    // but mounted Pitch180, noisy enough that the evidence is weak
+    const flight = orientedFlight(12, 8, { maxTilt: 30, noise: 60 })
+    const options = {
+      ...flight, earthField: EARTH_FIELD, orientation: 8, yawSource: 'mag',
+    }
+    const external = checkOrientation(options)
+    expect(external.minCostRatio).toBe(ORIENTATION_COST_RATIO)
+    expect(external.costRatio).toBeGreaterThan(ORIENTATION_COST_RATIO)
+    expect(external.costRatio).toBeLessThan(INTERNAL_ORIENTATION_COST_RATIO)
+    expect(external.suggestion).toBe(12)
+    const internal = checkOrientation({ ...options, minCostRatio: INTERNAL_ORIENTATION_COST_RATIO })
+    expect(internal.checked).toBe(true)
+    expect(internal.correct).toBe(false)
+    expect(internal.suggestion).toBe(null)
+    // with the tilts of a full calibration the evidence is strong enough
+    const minCostRatio = INTERNAL_ORIENTATION_COST_RATIO
+    const tilted = orientedFlight(12, 8)
+    const strong = checkOrientation({
+      ...tilted, earthField: EARTH_FIELD, orientation: 8, minCostRatio,
+    })
+    expect(strong.costRatio).toBeGreaterThan(INTERNAL_ORIENTATION_COST_RATIO)
+    expect(strong.suggestion).toBe(12)
+  })
+
+  test('reorientField gives the field the firmware would with another rotation', () => {
+    const sensor = { x: [1, 0.2], y: [2, -0.5], z: [3, 0.7] }
+    const rotated = (rotation) => {
+      const m = rotationMatrix(rotation)
+      return {
+        x: sensor.x.map((x, i) => m[0][0] * x + m[0][1] * sensor.y[i] + m[0][2] * sensor.z[i]),
+        y: sensor.x.map((x, i) => m[1][0] * x + m[1][1] * sensor.y[i] + m[1][2] * sensor.z[i]),
+        z: sensor.x.map((x, i) => m[2][0] * x + m[2][1] * sensor.y[i] + m[2][2] * sensor.z[i]),
+      }
+    }
+    for (const [from, to] of [[12, 8], [0, 10], [8, 8], [37, 2]]) {
+      const field = reorientField(rotated(from), from, to)
+      const expected = rotated(to)
+      for (const axis of ['x', 'y', 'z']) {
+        expectClose(field[axis], expected[axis], 1e-12)
+      }
+    }
+    expect(reorientField(sensor, 101, 0)).toBe(null)
+  })
+
+  test('custom rotations are not checked', () => {
     const flight = orientedFlight(8, 12)
-    const options = { ...flight, earthField: EARTH_FIELD }
-    const internal = checkOrientation({ ...options, orientation: 12, external: false })
-    expect(internal.checked).toBe(false)
-    expect(internal.message).toMatch(/Internal.*AHRS_ORIENTATION/)
-    const custom = checkOrientation({ ...options, orientation: 101, external: true })
+    const custom = checkOrientation({ ...flight, earthField: EARTH_FIELD, orientation: 101 })
     expect(custom.checked).toBe(false)
     expect(custom.message).toMatch(/101:Custom 1/)
   })

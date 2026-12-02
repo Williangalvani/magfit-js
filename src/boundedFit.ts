@@ -6,7 +6,7 @@ import type {
   Calibration, Field, FitFailure, FitSuccess, Vector, YawSource,
 } from './vendor/tools/magfit'
 import {
-  applyCalibration, calibrationError, fitBlocker, PARAM_RANGES, rangeViolations, selectFitSamples,
+  applyCalibration, calibrationError, fitBlocker, PARAM_RANGES, rangeViolations, rangeWarnings, selectFitSamples,
 } from './vendor/tools/magfit'
 import type { FitSelection } from './vendorTypes'
 
@@ -377,8 +377,10 @@ export function fitBoundedIron({
   })
   return {
     ok: true,
+    fitType: 'iron',
     valid: violations.length === 0,
     violations,
+    warnings: rangeWarnings(cal),
     cal,
     // bin weighted, the mean weight is 1
     rmsError: Math.sqrt(cost / indices.length),

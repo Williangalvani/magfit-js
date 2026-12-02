@@ -10,7 +10,10 @@ import type {
 } from '../types'
 import { mavlink20, MAVLink20Processor } from '../vendor/libs/mavlink'
 import { earthFieldNED } from '../vendor/mavextra/earthfield'
-import { applyCalibration, expectedFromYaw, removeCalibration } from '../vendor/tools/magfit'
+import {
+  applyCalibration, expectedFromYaw, INTERNAL_ORIENTATION_COST_RATIO, ORIENTATION_COST_RATIO, removeCalibration,
+  reorientField,
+} from '../vendor/tools/magfit'
 import { summarizeLog } from '../vendor/tools/parsers/summarizeLog'
 import { bufferReader, FORMATS, writerWith } from './dataflashWriter'
 
@@ -204,6 +207,106 @@ describe('dataflash log', () => {
 })
 
 // 8 byte big endian timestamp in us, then the packet
+describe('orientation check', () => {
+  const LOCATION = { lat: LAT, lon: LON, source: 'GPS' }
+  const OPTIONS = { fitType: 'offsets', fitMotor: false, yawSource: 'mag' } as const
+  const OFFSETS = [60, -40, 90]
+
+  // A compass whose field needs rotation mounted, logged with the firmware rotating it by applied
+  function orientedLog(mounted: number, applied: number, params: Record<string, number>): FitLog {
+    const data = flight()
+    const expected = expectedFromYaw(EARTH_FIELD, data.roll, data.pitch, data.yaw)
+    const raw = {
+      x: expected.x.map((v) => v - OFFSETS[0]),
+      y: expected.y.map((v) => v - OFFSETS[1]),
+      z: expected.z.map((v) => v - OFFSETS[2]),
+    }
+    const logParams: Record<string, number> = {
+      ...OLD_PARAMS, COMPASS_OFS_X: 0, COMPASS_OFS_Y: 0, COMPASS_OFS_Z: 0, ...params,
+    }
+    return {
+      kind: 'dataflash',
+      compasses: [{
+        name: 'MAG[0]',
+        instance: 1,
+        time: data.time,
+        field: reorientField(raw, mounted, applied) as Field,
+        offsets: null,
+        motor: null,
+      }],
+      attitude: {
+        time: data.time, roll: data.roll, pitch: data.pitch, yaw: data.yaw,
+      },
+      battery: null,
+      params: Object.entries(logParams).map(([name, value]) => [0, name, value]),
+    }
+  }
+
+  test('an internal compass is checked against the board rotation, on strong evidence', () => {
+    const params = { COMPASS_EXTERNAL: 0, COMPASS_ORIENT: 0, AHRS_ORIENTATION: 0 }
+    const result = computeFit('/logs/internal.BIN', orientedLog(8, 0, params), LOCATION, OPTIONS)
+    expect(result.logParams.AHRS_ORIENTATION).toBe(0)
+    const [compass] = result.compasses
+    expect(compass.orientation).toEqual({
+      orientationName: 'COMPASS_ORIENT',
+      externalName: 'COMPASS_EXTERNAL',
+      orientation: 0,
+      external: false,
+      rotation: 0,
+      rotationParam: 'AHRS_ORIENTATION',
+    })
+    const check = compass.orientationCheck
+    expect(check.checked).toBe(true)
+    if (check.checked) {
+      expect(check.orientation).toBe(0)
+      expect(check.minCostRatio).toBe(INTERNAL_ORIENTATION_COST_RATIO)
+      expect(check.costRatio).toBeGreaterThan(INTERNAL_ORIENTATION_COST_RATIO)
+      expect(check.suggestion).toBe(8)
+    }
+  })
+
+  test('COMPASS_ORIENTx of an internal compass is not used', () => {
+    const params = { COMPASS_EXTERNAL: 0, COMPASS_ORIENT: 12, AHRS_ORIENTATION: 8 }
+    const result = computeFit('/logs/board.BIN', orientedLog(8, 8, params), LOCATION, OPTIONS)
+    expect(result.logParams.AHRS_ORIENTATION).toBe(8)
+    const [compass] = result.compasses
+    expect(compass.orientation?.rotation).toBe(8)
+    const check = compass.orientationCheck
+    expect(check.checked).toBe(true)
+    if (check.checked) {
+      expect(check.orientation).toBe(8)
+      expect(check.correct).toBe(true)
+      expect(check.suggestion).toBe(null)
+    }
+  })
+
+  test('an external compass is checked against COMPASS_ORIENTx', () => {
+    const params = { COMPASS_EXTERNAL: 1, COMPASS_ORIENT: 12, AHRS_ORIENTATION: 8 }
+    const [compass] = computeFit('/logs/external.BIN', orientedLog(8, 12, params), LOCATION, OPTIONS).compasses
+    expect(compass.orientation).toMatchObject({ rotation: 12, rotationParam: 'COMPASS_ORIENT' })
+    const check = compass.orientationCheck
+    expect(check.checked).toBe(true)
+    if (check.checked) {
+      expect(check.orientation).toBe(12)
+      expect(check.minCostRatio).toBe(ORIENTATION_COST_RATIO)
+      expect(check.suggestion).toBe(8)
+    }
+  })
+
+  test('not checked if the rotation the firmware applied changed during the log', () => {
+    const params = { COMPASS_EXTERNAL: 0, COMPASS_ORIENT: 0, AHRS_ORIENTATION: 0 }
+    const log = orientedLog(8, 0, params)
+    log.params.push([10000, 'AHRS_ORIENTATION', 2])
+    const [internal] = computeFit('/logs/changed.BIN', log, LOCATION, OPTIONS).compasses
+    expect(internal.orientationCheck).toEqual({ checked: false, message: 'AHRS_ORIENTATION changed during the log' })
+
+    const external = orientedLog(8, 12, { COMPASS_EXTERNAL: 1, COMPASS_ORIENT: 12, AHRS_ORIENTATION: 0 })
+    external.params.push([10000, 'AHRS_ORIENTATION', 2])
+    const [compass] = computeFit('/logs/external.BIN', external, LOCATION, OPTIONS).compasses
+    expect(compass.orientationCheck.checked && compass.orientationCheck.suggestion).toBe(8)
+  })
+})
+
 function tlogPacket(processor: MAVLink20Processor, timeUs: number, name: string, ...args: unknown[]): Uint8Array {
   const Message = mavlink20.messages[name]
   const packet = Uint8Array.from(new Message(...args).pack(processor))

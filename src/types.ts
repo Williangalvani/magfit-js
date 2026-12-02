@@ -1,10 +1,11 @@
 import type { LogSummary, SummaryLocation } from './vendor/tools/logSummary'
 import type {
-  Calibration, Field, FitOutcome, FitType, OrientationCheck, RangeViolation, YawSource,
+  Calibration, CurrentCheck, Field, FitOutcome, FitType, FitTypeOrAuto, OrientationCheck, RangeViolation, YawSource,
 } from './vendor/tools/magfit'
 
 export type {
-  Calibration, Field, FitOutcome, FitType, LogSummary, OrientationCheck, RangeViolation, SummaryLocation, YawSource,
+  Calibration, CurrentCheck, Field, FitOutcome, FitType, FitTypeOrAuto, LogSummary, OrientationCheck, RangeViolation,
+  SummaryLocation, YawSource,
 }
 
 export type LogKind = 'dataflash' | 'tlog'
@@ -47,8 +48,14 @@ export interface FitLog {
 
 export interface OrientationParams {
   orientationName: string
+  // COMPASS_EXTERNx (COMPASS_EXTERNAL for the first compass)
+  externalName: string
   orientation: number
   external: boolean
+  // The rotation the firmware applied, set by rotationParam: COMPASS_ORIENTx if external, AHRS_ORIENTATION (the
+  // board) if internal
+  rotation: number
+  rotationParam: string
 }
 
 // few-samples: fewer than MIN_HOLDOUT_SAMPLES test samples, low-coverage: they cover less than MIN_HOLDOUT_COVERAGE

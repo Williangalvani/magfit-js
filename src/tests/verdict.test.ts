@@ -16,8 +16,10 @@ const CAL: Calibration = {
 function outcome(coverage = 0.5): FitOutcome {
   return {
     ok: true,
+    fitType: 'offsets',
     valid: true,
     violations: [],
+    warnings: [],
     cal: CAL,
     rmsError: 2,
     numSamples: 1500,
@@ -48,7 +50,7 @@ function compass(patch: Partial<CompassFit> = {}, fitType: FitType = 'offsets'):
     alternatives: [],
     logCalibration: CAL,
     orientation: null,
-    orientationCheck: { checked: false, message: 'Internal compass' },
+    orientationCheck: { checked: false, message: 'No attitude yaw data' },
     motorRemoved: true,
     changedParams: [],
     error: null,
