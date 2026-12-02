@@ -243,6 +243,13 @@ export type WorkerResponse = { id: number, progress: number }
   | { id: number, error: string }
   | { id: number, cancelled: true }
 
+// assessCurrent() of the vendored magfit on the battery current, name: its source
+export interface BatteryCurrentCheck extends CurrentCheck {
+  name: string
+  // The sensor reads wrong. Otherwise an unusable current only means the log can't calibrate motor compensation.
+  fault: boolean
+}
+
 export interface FitResult {
   path: string
   kind: LogKind
@@ -253,5 +260,8 @@ export interface FitResult {
   logParams: Record<string, number>
   hasParams: boolean
   currentSource: string | null
+  // null without a battery current. If it is not usable, no compass fits motor compensation. If it is a fault,
+  // motor compensation is turned off when applying.
+  currentCheck: BatteryCurrentCheck | null
   levelOnly: LevelOnly
 }

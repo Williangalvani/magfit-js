@@ -465,6 +465,85 @@ describe('field check', () => {
   })
 })
 
+describe('battery current check', () => {
+  const MOTOR: FitOptions = { ...IRON, fitMotor: true }
+  const log = syntheticLog({ n: 1000, compasses: 2 })
+  const { time } = log.battery!
+
+  test('a constant negative current is not used for motor compensation', () => {
+    const negative = { ...log, battery: { name: 'BAT.Curr', time, current: time.map(() => -133) } }
+    const result = computeFit('/logs/v.BIN', negative, LOCATION, MOTOR)
+    expect(result.currentCheck).toMatchObject({
+      name: 'BAT.Curr', usable: false, median: -133, correlation: null, fault: true,
+    })
+    expect(result.currentCheck?.reasons).toEqual(['negative (median -133.0 A)', 'constant (-133.0 to -133.0 A)'])
+    for (const compass of result.compasses) {
+      expect(compass.options.fitMotor).toBe(false)
+      expect(compass.alternatives.every((alternative) => !alternative.options.fitMotor)).toBe(true)
+      expect(compass.fit.ok && compass.fit.cal.motor).toEqual([0, 0, 0])
+    }
+  })
+
+  test('a current that varies is used', () => {
+    const result = computeFit('/logs/w.BIN', log, LOCATION, MOTOR)
+    expect(result.currentCheck).toMatchObject({
+      name: 'BAT.Curr', usable: true, reasons: [], fault: false,
+    })
+    expect(result.compasses.every((compass) => compass.options.fitMotor)).toBe(true)
+  })
+
+  test('a good sensor on a log rotated by hand is not a fault, the log only has no motor data', () => {
+    const idle: FitLog = {
+      ...log,
+      battery: { name: 'BAT.Curr', time, current: time.map(() => 0.3) },
+      arming: { time: [time[0]], armed: [false] },
+    }
+    const result = computeFit('/logs/z.BIN', idle, LOCATION, MOTOR)
+    expect(result.currentCheck).toMatchObject({ usable: false, fault: false })
+    expect(result.currentCheck?.reasons).toEqual([
+      'constant (0.3 to 0.3 A)', 'the vehicle was not armed during the log',
+    ])
+    expect(result.compasses.every((compass) => !compass.options.fitMotor)).toBe(true)
+  })
+
+  test('a current that does not follow the motor output is a fault', () => {
+    const params = [...log.params, [0, 'SERVO1_FUNCTION', 33] as [number, string, number]]
+    const span = time[time.length - 1] - time[0]
+    const ramp = time.map((value) => (value - time[0]) / span)
+    const backwards: FitLog = {
+      ...log,
+      params,
+      battery: { name: 'BAT.Curr', time, current: ramp.map((value) => 30 - 20 * value) },
+      outputs: { name: 'RCOU', time, channels: { 1: ramp.map((value) => 1100 + 800 * value) } },
+    }
+    const result = computeFit('/logs/c.BIN', backwards, LOCATION, MOTOR)
+    expect(result.currentCheck?.reasons).toContainEqual(expect.stringMatching(/^does not follow the motor output/))
+    expect(result.currentCheck?.fault).toBe(true)
+  })
+
+  test('with the motor output and arming of the log', () => {
+    const params = [...log.params, [0, 'SERVO1_FUNCTION', 33] as [number, string, number]]
+    const idle: FitLog = {
+      ...log,
+      params,
+      outputs: { name: 'RCOU', time, channels: { 1: time.map(() => 1100) } },
+      arming: { time: [time[0]], armed: [false] },
+    }
+    const result = computeFit('/logs/x.BIN', idle, LOCATION, MOTOR)
+    expect(result.currentCheck?.usable).toBe(false)
+    expect(result.currentCheck?.reasons).toContain('the vehicle was not armed during the log')
+    expect(result.currentCheck?.reasons).toContainEqual(expect.stringMatching(/A with the motors off$/))
+    expect(result.currentCheck?.fault).toBe(true)
+    expect(result.compasses[0].options.fitMotor).toBe(false)
+  })
+
+  test('none without a current', () => {
+    const result = computeFit('/logs/y.BIN', { ...log, battery: null }, LOCATION, MOTOR)
+    expect(result.currentCheck).toBe(null)
+    expect(result.compasses[0].options.fitMotor).toBe(false)
+  })
+})
+
 describe('logged motor compensation', () => {
   const OFFSETS: FitOptions = { ...IRON, fitType: 'offsets' }
   const log = syntheticLog({ n: 400, compasses: 2 })

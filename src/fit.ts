@@ -9,20 +9,21 @@ import {
   boundedCheck, holdoutCheck, holdoutCoverage, levelOnly, MIN_HOLDOUT_COVERAGE, MIN_HOLDOUT_SAMPLES, splitIndex,
   splitTime, stabilityCheck,
 } from './gate'
+import { armedAt, throttleSeries } from './motorOutput'
 import {
   AXES, calibrationFromParams, compassParamName, externalParamName, isNewParamFormat, orientParamName,
 } from './params'
 import ParamTimeline from './paramTimeline'
 import type {
-  AlternativeKind, Calibration, CompassAlternative, CompassFit, CompassSamples, Field, FieldCheck, FitLog, FitOptions,
-  FitOutcome, FitResult, FitType, GateCheck, Holdout, HoldoutError, IronAssessment, OrientationCheck,
-  OrientationParams, SummaryLocation, YawSource,
+  AlternativeKind, BatteryCurrentCheck, Calibration, CompassAlternative, CompassFit, CompassSamples, Field, FieldCheck,
+  FitLog, FitOptions, FitOutcome, FitResult, FitType, GateCheck, Holdout, HoldoutError, IronAssessment,
+  OrientationCheck, OrientationParams, SummaryLocation, YawSource,
 } from './types'
 import { earthFieldNED } from './vendor/mavextra/earthfield'
 import {
-  applyCalibration, AUTO_FIT_IMPROVEMENT, calibrationError, checkOrientation, fieldBins, fitCalibration,
-  INTERNAL_ORIENTATION_COST_RATIO, interpolate, MOT_COMP_CURRENT, ORIENTATION_COST_RATIO, removeCalibration,
-  weightedRms,
+  applyCalibration, assessCurrent, AUTO_FIT_IMPROVEMENT, calibrationError, checkOrientation, fieldBins,
+  fitCalibration, INTERNAL_ORIENTATION_COST_RATIO, interpolate, MOT_COMP_CURRENT, ORIENTATION_COST_RATIO,
+  removeCalibration, weightedRms,
 } from './vendor/tools/magfit'
 
 // Same as MagFitTool
@@ -630,6 +631,31 @@ function fitCompass(
 
 const LOG_PARAM_PATTERN = /^(COMPASS|AHRS_ORIENTATION$)/
 
+// The reasons of assessCurrent() that mean the sensor reads wrong: a negative current, a high current with the motors
+// off, a current that doesn't follow the motor output. Too few samples, a constant current, a vehicle never armed or
+// a zero motor output only mean the log doesn't show the motor's effect. The vendored limits are not exported, so the
+// reasons are matched.
+const CURRENT_FAULTS = [/^negative /, / A with the motors off$/, /^does not follow the motor output /]
+
+// Whether the battery current follows the motor output and arming, as MagFitTool's currentCheck, null without one
+function checkCurrent(log: FitLog, params: LogParams): BatteryCurrentCheck | null {
+  const { battery } = log
+  if (battery === null) {
+    return null
+  }
+  const throttle = throttleSeries(log.outputs, params.last)
+  const check = assessCurrent({
+    current: battery.current,
+    throttle: throttle ? interpolate(throttle.time, throttle.throttle, battery.time) : null,
+    armed: armedAt(log.arming, battery.time),
+  })
+  return {
+    ...check,
+    name: battery.name,
+    fault: check.reasons.some((reason) => CURRENT_FAULTS.some((pattern) => pattern.test(reason))),
+  }
+}
+
 // vehicle: of the log's summary, otherwise the autopilot's, to detect level only logs
 export function computeFit(
   path: string,
@@ -645,6 +671,9 @@ export function computeFit(
   const params = new LogParams(log)
   const split = splitTime(log)
   const level = levelOnly(log, vehicle)
+  const currentCheck = checkCurrent(log, params)
+  // the motor compensation applied in the log is still removed with the current
+  const fitOptions = { ...options, fitMotor: options.fitMotor && currentCheck?.usable !== false }
   return {
     path,
     kind: log.kind,
@@ -656,12 +685,13 @@ export function computeFit(
       split,
       params,
       earthField,
-      options,
+      fitOptions,
       level.level,
     )),
     logParams: Object.fromEntries(Object.entries(params.last).filter(([name]) => LOG_PARAM_PATTERN.test(name))),
     hasParams: log.params.length > 0,
     currentSource: log.battery?.name ?? null,
+    currentCheck,
     levelOnly: level,
   }
 }

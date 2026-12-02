@@ -52,6 +52,10 @@ export function holdoutImprovement(holdout: Holdout): number | null {
   return holdout.error === null ? holdoutGain(holdout) : null
 }
 
+export function orientationSuggestion(compass: CompassFit): number | null {
+  return compass.orientationCheck.checked ? compass.orientationCheck.suggestion : null
+}
+
 // Whether the field doesn't match the earth field at the location, false if it could not be checked
 export function locationMismatch({ fieldCheck }: CompassFit): boolean {
   if (!fieldCheck) {

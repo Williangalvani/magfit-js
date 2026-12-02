@@ -61,6 +61,7 @@ function result(compasses: CompassFit[]): FitResult {
     logParams: {},
     hasParams: true,
     currentSource: null,
+    currentCheck: null,
     levelOnly: {
       level: false, reason: null, vehicle: null, tiltSpread: null,
     },
