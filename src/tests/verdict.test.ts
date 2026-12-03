@@ -2,11 +2,11 @@ import { describe, expect, test } from 'bun:test'
 
 import { LOW_COVERAGE } from '../fitNotes'
 import type {
-  Calibration, CompassFit, FitOutcome, FitType, Holdout,
+  Calibration, CompassFit, FitOutcome, FitResult, FitType, Holdout, ReorientedFit,
 } from '../types'
 import {
-  compassVerdict, FIELD_CHECK, holdoutImprovement, locationMismatch, moreDataHint, VERDICT, verdictConfirmText,
-  verdictHint,
+  applyOrientationChoices, compassVerdict, FIELD_CHECK, holdoutImprovement, locationMismatch, moreDataHint,
+  orientationInUse, orientedCompass, VERDICT, verdictConfirmText, verdictHint,
 } from '../verdict'
 
 const CAL: Calibration = {
@@ -54,6 +54,7 @@ function compass(patch: Partial<CompassFit> = {}, fitType: FitType = 'offsets'):
     motorRemoved: true,
     changedParams: [],
     error: null,
+    reoriented: null,
     ...patch,
   }
 }
@@ -176,6 +177,71 @@ describe('compassVerdict', () => {
     // only Ready is demoted
     expect(compassVerdict(compass({ ...field(2, 0), holdout: holdout(100, 200) })).reason).toBe('worse')
     expect(compassVerdict(compass({ ...field(2, 0), holdout: holdout(100, 98) })).reason).toBe('small-gain')
+  })
+})
+
+describe('orientation choice', () => {
+  const CHECK = {
+    checked: true, correct: false, suggestion: 8, costRatio: 40, results: [], loggedRmsError: 100,
+  } as unknown as CompassFit['orientationCheck']
+
+  function reoriented(patch: Partial<ReorientedFit> = {}): ReorientedFit {
+    return {
+      rotation: 8,
+      options: { fitType: 'scale', fitMotor: false, yawSource: 'mag' },
+      fit: outcome(),
+      before: 120,
+      after: 4,
+      holdout: holdout(100, 6),
+      fieldCheck: null,
+      iron: null,
+      alternatives: [],
+      ...patch,
+    }
+  }
+
+  // the logged orientation's fit is worse on the hold-out than the logged calibration
+  const misoriented = compass({ orientationCheck: CHECK, holdout: holdout(100, 200), reoriented: reoriented() })
+
+  test('the fit of the chosen orientation', () => {
+    const changed = orientedCompass(misoriented, 'change')
+    expect(changed).toMatchObject({ after: 4, holdout: holdout(100, 6), options: { fitType: 'scale' } })
+    expect(changed.orientationCheck).toBe(CHECK)
+    expect(changed.reoriented).toBe(misoriented.reoriented)
+    expect(orientedCompass(changed, 'change')).toEqual(changed)
+    expect(orientedCompass(misoriented, 'keep')).toBe(misoriented)
+    expect(compassVerdict(orientedCompass(misoriented, 'change')).kind).toBe('ready')
+    expect(compassVerdict(orientedCompass(misoriented, 'keep')).reason).toBe('worse')
+  })
+
+  test('the pilot\'s choice, before one the better verdict, the suggested orientation on a tie', () => {
+    expect(orientationInUse(misoriented, 'keep')).toBe('keep')
+    expect(orientationInUse(misoriented, 'change')).toBe('change')
+    expect(orientationInUse(misoriented, undefined)).toBe('change')
+    const reorientedWorse = {
+      ...misoriented, holdout: holdout(100, 30), reoriented: reoriented({ holdout: holdout(100, 300) }),
+    }
+    expect(orientationInUse(reorientedWorse, undefined)).toBe('keep')
+    const bothReady = { ...misoriented, holdout: holdout(100, 30) }
+    expect(orientationInUse(bothReady, undefined)).toBe('change')
+    // a failed fit is below any verdict
+    const reorientedFailed = { ...reorientedWorse, reoriented: reoriented({ fit: { ok: false, message: 'x' } }) }
+    expect(orientationInUse({ ...reorientedFailed, holdout: holdout(100, 300) }, undefined)).toBe('keep')
+  })
+
+  test('the logged orientation without a suggestion', () => {
+    const correct = compass({ reoriented: null })
+    expect(orientationInUse(correct, 'change')).toBe('keep')
+    expect(orientedCompass(correct, 'change')).toBe(correct)
+  })
+
+  test('the result as shown', () => {
+    const result = {
+      compasses: [misoriented, compass({ instance: 2 })],
+    } as FitResult
+    expect(applyOrientationChoices(result, {}).compasses.map(({ after }) => after)).toEqual([4, 20])
+    expect(applyOrientationChoices(result, { 1: 'keep', 2: 'change' }).compasses.map(({ after }) => after))
+      .toEqual([20, 20])
   })
 })
 

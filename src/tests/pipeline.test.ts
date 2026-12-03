@@ -6,7 +6,7 @@ import extractFitLog from '../fitData'
 import httpRangeReader, { RANGE_TIMEOUT_MS, RANGE_TIMEOUT_MS_PER_MIB, rangeTimeout } from '../httpReader'
 import { logScore } from '../selection'
 import type {
-  Calibration, Field, FitLog, LogSummary,
+  Calibration, CompassFit, Field, FitLog, LogSummary,
 } from '../types'
 import { mavlink20, MAVLink20Processor } from '../vendor/libs/mavlink'
 import { earthFieldNED } from '../vendor/mavextra/earthfield'
@@ -293,6 +293,54 @@ describe('orientation check', () => {
       expect(check.minCostRatio).toBe(ORIENTATION_COST_RATIO)
       expect(check.suggestion).toBe(8)
     }
+  })
+
+  // with the logged orientation the field can't be fitted, with the suggested one the calibration is recovered
+  function expectReoriented(compass: CompassFit, rotation: number): void {
+    const { reoriented } = compass
+    expect(reoriented?.rotation).toBe(rotation)
+    expect(reoriented?.fit.ok).toBe(true)
+    if (!reoriented?.fit.ok) {
+      return
+    }
+    expectCloseTo(reoriented.fit.cal.offsets, OFFSETS, 1)
+    expect(reoriented.options).toEqual(compass.options)
+    // of the logged field, weighted by the bins of the rotated raw field
+    expect(reoriented.before).toBeGreaterThan(100)
+    expect(compass.after).toBeGreaterThan(100)
+    expect(reoriented.after).toBeLessThan(2)
+    expect(reoriented.holdout.error).toBe(null)
+    expect(reoriented.holdout.after).toBeLessThan(2)
+    expect(reoriented.fieldCheck?.strengthRatio).toBeCloseTo(1, 2)
+  }
+
+  test('an external compass is fitted again for the suggested orientation', () => {
+    const params = { COMPASS_EXTERNAL: 1, COMPASS_ORIENT: 12, AHRS_ORIENTATION: 8 }
+    const [compass] = computeFit('/logs/external.BIN', orientedLog(8, 12, params), LOCATION, OPTIONS).compasses
+    expectReoriented(compass, 8)
+  })
+
+  test('an internal compass is fitted again for the suggested orientation instead of the board one', () => {
+    const params = { COMPASS_EXTERNAL: 0, COMPASS_ORIENT: 0, AHRS_ORIENTATION: 4 }
+    const [compass] = computeFit('/logs/internal.BIN', orientedLog(8, 4, params), LOCATION, OPTIONS).compasses
+    expect(compass.orientation?.rotation).toBe(4)
+    expectReoriented(compass, 8)
+  })
+
+  test('with the same choice of fit', () => {
+    const params = { COMPASS_EXTERNAL: 1, COMPASS_ORIENT: 12, AHRS_ORIENTATION: 0 }
+    const options = { ...OPTIONS, fitType: 'scale' } as const
+    const [compass] = computeFit('/logs/scale.BIN', orientedLog(8, 12, params), LOCATION, options).compasses
+    expectReoriented(compass, 8)
+    const { reoriented } = compass
+    expect(reoriented?.fit.ok && reoriented.fit.candidates?.map(({ fitType }) => fitType)).toEqual(['offsets', 'scale'])
+  })
+
+  test('none without a suggestion', () => {
+    const params = { COMPASS_EXTERNAL: 1, COMPASS_ORIENT: 8, AHRS_ORIENTATION: 0 }
+    const [compass] = computeFit('/logs/right.BIN', orientedLog(8, 8, params), LOCATION, OPTIONS).compasses
+    expect(compass.orientationCheck.checked && compass.orientationCheck.suggestion).toBe(null)
+    expect(compass.reoriented).toBe(null)
   })
 
   test('not checked if the rotation the firmware applied changed during the log', () => {

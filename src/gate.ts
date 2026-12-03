@@ -3,7 +3,7 @@
 // has to beat the logged calibration on the rest of the log. Thresholds from a study on 110 logs, where
 // unconstrained iron fits were often out of range or ill conditioned.
 import type {
-  AlternativeKind, Calibration, FitLog, FitResult, GateCheck, Holdout, LevelOnly,
+  AlternativeKind, Calibration, CompassPick, FitLog, FitResult, GateCheck, Holdout, LevelOnly,
 } from './types'
 import { NUM_BINS } from './vendor/tools/magfit'
 
@@ -188,22 +188,29 @@ export function boundedCheck(
   }
 }
 
+function choosePick<T extends CompassPick>(pick: T, choice: AlternativeKind | undefined): T {
+  const chosen = pick.alternatives.find((alternative) => alternative.kind === choice)
+  if (chosen === undefined) {
+    return pick
+  }
+  const {
+    options, fit, before, after, holdout, fieldCheck,
+  } = chosen
+  return {
+    ...pick, options, fit, before, after, holdout, fieldCheck,
+  }
+}
+
 // The result with the chosen alternative of each compass (by instance) in place of its automatic pick, for
-// planCalibration()
+// planCalibration(). The fit for the suggested orientation gets the same choice, if it has that alternative.
 export function applyFitChoices(result: FitResult, choices: Record<number, AlternativeKind | undefined>): FitResult {
   return {
     ...result,
     compasses: result.compasses.map((compass) => {
-      const chosen = compass.alternatives.find((alternative) => alternative.kind === choices[compass.instance])
-      if (chosen === undefined) {
-        return compass
-      }
-      const {
-        options, fit, before, after, holdout, fieldCheck,
-      } = chosen
-      return {
-        ...compass, options, fit, before, after, holdout, fieldCheck,
-      }
+      const choice = choices[compass.instance]
+      const chosen = choosePick(compass, choice)
+      const reoriented = compass.reoriented && choosePick(compass.reoriented, choice)
+      return reoriented === compass.reoriented ? chosen : { ...chosen, reoriented }
     }),
   }
 }

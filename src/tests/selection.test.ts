@@ -179,6 +179,7 @@ describe('diveAutoPickReady', () => {
       motorRemoved: true,
       changedParams: [],
       error: null,
+      reoriented: null,
     }
   }
 

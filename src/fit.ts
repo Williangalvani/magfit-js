@@ -1,9 +1,10 @@
 // The fit of UAVLogViewer's MagFitTool widget (MagFitTool.vue at the vendored
 // commit) on the data of a FitLog: the logged calibration is removed from the
 // logged field to get the raw field, which is fitted, and the result compared
-// with the logged field and checked for a wrong compass orientation. Every fit
-// is also fitted on the first part of the log and checked on the rest, and an
-// iron fit is only picked if it passes the checks of gate.ts.
+// with the logged field and checked for a wrong compass orientation. A compass
+// whose orientation looks wrong is fitted again for the suggested one. Every
+// fit is also fitted on the first part of the log and checked on the rest, and
+// an iron fit is only picked if it passes the checks of gate.ts.
 import { fitBoundedIron } from './boundedFit'
 import {
   boundedCheck, holdoutCheck, holdoutCoverage, levelOnly, MIN_HOLDOUT_COVERAGE, MIN_HOLDOUT_SAMPLES, splitIndex,
@@ -15,15 +16,15 @@ import {
 } from './params'
 import ParamTimeline from './paramTimeline'
 import type {
-  AlternativeKind, BatteryCurrentCheck, Calibration, CompassAlternative, CompassFit, CompassSamples, Field, FieldCheck,
-  FitLog, FitOptions, FitOutcome, FitResult, FitType, GateCheck, Holdout, HoldoutError, IronAssessment,
-  OrientationCheck, OrientationParams, SummaryLocation, YawSource,
+  AlternativeKind, BatteryCurrentCheck, Calibration, CompassAlternative, CompassFit, CompassPick, CompassSamples, Field,
+  FieldCheck, FitLog, FitOptions, FitOutcome, FitResult, FitType, GateCheck, Holdout, HoldoutError, IronAssessment,
+  OrientationCheck, OrientationParams, ReorientedFit, SummaryLocation, YawSource,
 } from './types'
 import { earthFieldNED } from './vendor/mavextra/earthfield'
 import {
   applyCalibration, assessCurrent, AUTO_FIT_IMPROVEMENT, calibrationError, checkOrientation, fieldBins,
   fitCalibration, INTERNAL_ORIENTATION_COST_RATIO, interpolate, MOT_COMP_CURRENT, ORIENTATION_COST_RATIO,
-  removeCalibration, weightedRms,
+  removeCalibration, reorientField, weightedRms,
 } from './vendor/tools/magfit'
 
 // Same as MagFitTool
@@ -487,10 +488,6 @@ function fitFallback(whole: CompassData, parts: CompassParts | null, requested: 
   return alternative('fallback', options, fitted, holdout, false, null)
 }
 
-type CompassPick = Pick<
-  CompassFit, 'options' | 'fit' | 'before' | 'after' | 'holdout' | 'fieldCheck' | 'iron' | 'alternatives'
->
-
 // The unconstrained iron fit if it is in range, otherwise the bounded one, picked if it passes the gate on a
 // log that is not level only, otherwise the fallback
 function fitIron(whole: CompassData, parts: CompassParts | null, options: FitOptions, level: boolean): CompassPick {
@@ -570,6 +567,59 @@ function fitIron(whole: CompassData, parts: CompassParts | null, options: FitOpt
   }
 }
 
+// An iron fit as fitIron() picks it, otherwise offsets or scale as the vendored 'auto' fit picks them
+function fitPick(whole: CompassData, parts: CompassParts | null, options: FitOptions, level: boolean): CompassPick {
+  if (options.fitType === 'iron') {
+    return fitIron(whole, parts, options, level)
+  }
+  const types = options.fitType === 'scale' ? PARTIAL_FIT_TYPES : [options.fitType]
+  const { options: chosen, fitted, holdout } = fitPartial(whole, parts, options, types)
+  return {
+    ...fitted, options: chosen, holdout, iron: null, alternatives: [],
+  }
+}
+
+// The raw field as the firmware would give it with the rotation to instead of from, null for an unknown rotation.
+// The bins depend on the raw field, they are computed again.
+function reorientData(data: CompassData, from: number, to: number): CompassData | null {
+  const raw = reorientField(data.input.raw, from, to)
+  return raw && { input: { ...data.input, raw }, common: data.common, bins: null }
+}
+
+// The fit for the suggested orientation, with the same choice of fit and checks as for the logged one
+function fitReoriented(
+  whole: CompassData,
+  parts: CompassParts | null,
+  orientation: OrientationParams | null,
+  check: OrientationCheck,
+  options: FitOptions,
+  level: boolean,
+): ReorientedFit | null {
+  if (!check.checked || check.suggestion === null || orientation === null) {
+    return null
+  }
+  const rotation = check.suggestion
+  const rotated = reorientData(whole, orientation.rotation, rotation)
+  if (rotated === null) {
+    const message = `Unknown rotation ${orientation.rotation}`
+    return {
+      rotation,
+      options,
+      fit: { ok: false, message },
+      before: null,
+      after: null,
+      holdout: holdoutError('no-data'),
+      fieldCheck: null,
+      iron: null,
+      alternatives: [],
+    }
+  }
+  const train = parts && reorientData(parts.train, orientation.rotation, rotation)
+  const test = parts && reorientData(parts.test, orientation.rotation, rotation)
+  const rotatedParts = train && test ? { train, test } : null
+  return { rotation, ...fitPick(rotated, rotatedParts, options, level) }
+}
+
 // split: the splitTime() of the log
 function fitCompass(
   log: FitLog,
@@ -601,6 +651,7 @@ function fitCompass(
     motorRemoved: input.motorRemoved,
     changedParams,
     error: null,
+    reoriented: null,
   }
   if (input.raw === null) {
     result.error = 'Existing iron calibration (DIA/ODI) is singular, cannot remove it'
@@ -618,14 +669,9 @@ function fitCompass(
       test: compassData(sliceInput(prepared, index), earthField, yawSource),
     }
   }
-  if (options.fitType === 'iron') {
-    Object.assign(result, fitIron(whole, parts, options, level))
-  } else {
-    const types = options.fitType === 'scale' ? PARTIAL_FIT_TYPES : [options.fitType]
-    const { options: chosen, fitted, holdout } = fitPartial(whole, parts, options, types)
-    Object.assign(result, fitted, { options: chosen, holdout })
-  }
+  Object.assign(result, fitPick(whole, parts, options, level))
   result.orientationCheck = orientationCheck(input, params, compass.instance, earthField, options)
+  result.reoriented = fitReoriented(whole, parts, result.orientation, result.orientationCheck, options, level)
   return result
 }
 

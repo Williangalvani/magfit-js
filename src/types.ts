@@ -198,7 +198,24 @@ export interface CompassFit {
   // Calibration params that changed during the log
   changedParams: string[]
   error: string | null
+  // Fitted on the raw field rotated as the firmware would with the suggested orientation (orientationCheck), null
+  // without a suggestion
+  reoriented: ReorientedFit | null
 }
+
+// The fit of a compass, picked as CompassFit's
+export type CompassPick = Pick<
+  CompassFit, 'options' | 'fit' | 'before' | 'after' | 'holdout' | 'fieldCheck' | 'iron' | 'alternatives'
+>
+
+export interface ReorientedFit extends CompassPick {
+  // the suggested orientation, the rotation the fit is for
+  rotation: number
+}
+
+// For a compass with a suggested orientation: keep the logged one and apply the fit for it, or change to the
+// suggestion and apply the fit for that
+export type OrientationChoice = 'keep' | 'change'
 
 export interface LatLon {
   lat: number

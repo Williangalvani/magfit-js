@@ -4,7 +4,9 @@ import { t } from 'ttag'
 
 import { LOW_COVERAGE } from './fitNotes'
 import { holdoutGain } from './gate'
-import type { CompassFit, Holdout } from './types'
+import type {
+  CompassFit, FitResult, Holdout, OrientationChoice,
+} from './types'
 import type { RunNoun } from './wording'
 
 export const VERDICT = {
@@ -54,6 +56,50 @@ export function holdoutImprovement(holdout: Holdout): number | null {
 
 export function orientationSuggestion(compass: CompassFit): number | null {
   return compass.orientationCheck.checked ? compass.orientationCheck.suggestion : null
+}
+
+// The compass with the fit for an orientation: for 'change', the one fitted for the suggested orientation
+export function orientedCompass(compass: CompassFit, choice: OrientationChoice): CompassFit {
+  const { reoriented } = compass
+  if (choice === 'keep' || reoriented === null) {
+    return compass
+  }
+  const { rotation: _, ...pick } = reoriented
+  return { ...compass, ...pick }
+}
+
+const KIND_RANK: Record<VerdictKind, number> = { failed: 1, 'needs-data': 2, ready: 3 }
+
+function verdictRank(compass: CompassFit): number {
+  return compass.fit.ok ? KIND_RANK[compassVerdict(compass).kind] : 0
+}
+
+// The orientation a compass is shown and planned with: the pilot's choice, before one the orientation whose fit has
+// the better verdict, the suggested one on a tie (the orientation check found it fits much better). The logged one
+// without a suggestion.
+export function orientationInUse(compass: CompassFit, choice: OrientationChoice | undefined): OrientationChoice {
+  if (orientationSuggestion(compass) === null || compass.reoriented === null) {
+    return 'keep'
+  }
+  if (choice !== undefined) {
+    return choice
+  }
+  return verdictRank(compass) > verdictRank(orientedCompass(compass, 'change')) ? 'keep' : 'change'
+}
+
+// The result with the fit of each compass for its orientation in use, what the dialog shows. planCalibration() takes
+// the result without it and the choices.
+export function applyOrientationChoices(
+  result: FitResult,
+  choices: Record<number, OrientationChoice | undefined>,
+): FitResult {
+  return {
+    ...result,
+    compasses: result.compasses.map((compass) => orientedCompass(
+      compass,
+      orientationInUse(compass, choices[compass.instance]),
+    )),
+  }
 }
 
 // Whether the field doesn't match the earth field at the location, false if it could not be checked

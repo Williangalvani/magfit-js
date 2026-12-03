@@ -48,6 +48,7 @@ function compass(instance: number, fitType: FitType, fit: FitOutcome): CompassFi
     motorRemoved: true,
     changedParams: [],
     error: null,
+    reoriented: null,
   }
 }
 

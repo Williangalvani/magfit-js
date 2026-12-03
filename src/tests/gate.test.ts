@@ -314,6 +314,21 @@ describe('level only logs', () => {
     expect(applyFitChoices(result, { 1: 'fallback' }).compasses[0].fit).toBe(compass.fit)
     expect(applyFitChoices(result, {}).compasses).toEqual(result.compasses)
   })
+
+  test('the fit for the suggested orientation gets the same choice', () => {
+    const result = computeFit('/logs/g.BIN', syntheticLog({ compasses: 1 }), LOCATION, IRON, 'Rover')
+    const [compass] = result.compasses
+    const reoriented = { ...compass, rotation: 8, alternatives: compass.alternatives.slice(0, 1) }
+    const misoriented = { ...result, compasses: [{ ...compass, reoriented }] }
+    const iron = compass.alternatives[0]
+    expect(applyFitChoices(misoriented, { 1: 'iron' }).compasses[0].reoriented).toMatchObject({
+      rotation: 8, options: iron.options, fit: iron.fit, after: iron.after,
+    })
+    // it doesn't have that alternative
+    const fallback = applyFitChoices(misoriented, { 1: 'fallback' }).compasses[0]
+    expect(fallback.reoriented).toBe(reoriented)
+    expect(applyFitChoices(misoriented, {}).compasses[0]).toBe(misoriented.compasses[0])
+  })
 })
 
 describe('hold-out error', () => {
