@@ -1,7 +1,9 @@
 # Vendored UAVLogViewer code
 
-Log summarizing and compass calibration fitting (MAGFit) from UAVLogViewer, used by the log-based compass calibration.
-Only `src/libs/magfit/magfit.worker.ts` loads the parsers and `mavlink.js`, so they stay out of the main bundle.
+Log summarizing and compass calibration fitting (MAGFit) from UAVLogViewer, used by this package.
+Only the `@bluerobotics/magfit/parse` entry (`src/parse.ts`, through `src/fitData.ts` and `tools/parsers/summarizeLog.js`)
+loads the parsers and `mavlink.js`. The main entry (`src/index.ts`) doesn't, so they stay out of the main thread
+bundle.
 
 - Repository: https://github.com/ArduPilot/UAVLogViewer, fork https://github.com/Williangalvani/UAVLogViewer
 - Branch: `cursor/magfit-lsq-undo-cal-295a`
@@ -31,14 +33,14 @@ Only `src/libs/magfit/magfit.worker.ts` loads the parsers and `mavlink.js`, so t
 | `third_party/jspack/LICENSE` | jspack 0.0.4 `LICENSE` |
 | `LICENSE` | UAVLogViewer `LICENSE` |
 
-Not vendored files are written for BlueOS:
+Not vendored files are written for this package (originally for BlueOS):
 
 - `shims/underscore.ts` and `shims/int64-buffer.ts`: the parts of the `underscore` and `int64-buffer` packages that
   `mavlink.js` uses, instead of adding them as dependencies.
 - `*.d.ts`: types of the vendored modules used from TypeScript.
 
-UAVLogViewer's `src/tools/deviceid.js` is not vendored, compass device IDs are decoded by
-`src/utils/deviceid_decoder.ts`.
+UAVLogViewer's `src/tools/deviceid.js` is not vendored, decoding compass device IDs is left to the application
+(BlueOS decodes them in `core/frontend/src/utils/deviceid_decoder.ts`).
 
 ## Local modifications
 
@@ -49,7 +51,8 @@ UAVLogViewer's `src/tools/deviceid.js` is not vendored, compass device IDs are d
 - `third_party/jspack/jspack.js`: `exports.jspack = new JSPack();` changed to `export const jspack = new JSPack();`.
 
 `parser.js` registers a `message` listener on `self` for its own worker protocol (`parse`, `loadType` and `trimFile`
-actions). It ignores the messages of `magfit.worker.ts`.
+actions). It ignores other messages, such as those of the application's own worker protocol (BlueOS's
+`magfit.worker.ts`).
 
 `buffer`, `events` and `util`, used by `mavlink.js`, are dependencies in `package.json`.
 

@@ -19,9 +19,12 @@ What is wrong in it:
 - The battery current is a constant -133 A while `COMPASS_MOTCT` is 2 with non-zero `COMPASS_MOT` params, so
   the logged field has motor compensation from a bogus current.
 
-`wilsonBoat.test.ts` runs the calibration on it as the dialog does and checks that it suggests rotation 8 for
-slot 1 only, fits offsets and scale (no motor compensation, too little coverage for iron) with the expected
-offsets, scales and errors, rejects the battery current and turns motor compensation off, and that the plan
-changes `COMPASS_ORIENT` to 8 (with a reboot), keeps the compass priorities and use flags, warns about the
-slot 3 scale, applies to the other slots on a vehicle with slots 1 and 2 swapped and refuses when a compass is
-missing.
+`wilsonBoat.test.ts` summarizes and fits it as BlueOS's log-based compass calibration does and checks that the
+log has the params a calibration plan needs, that the fit suggests rotation 8 for slot 1 only, fits offsets and
+scale (no motor compensation, too little coverage for iron) with the expected offsets, scales and errors, and
+rejects the battery current as a fault.
+
+The fixture is not in the published package. BlueOS tests its calibration plan on the same log (changing
+`COMPASS_ORIENT` to 8 with a reboot, turning motor compensation off, keeping the compass priorities and use flags,
+warning about the slot 3 scale, applying to the other slots on a vehicle with slots 1 and 2 swapped and refusing
+when a compass is missing) in its own tests.
